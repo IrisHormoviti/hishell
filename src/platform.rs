@@ -495,10 +495,8 @@ mod tests {
 
 	#[test]
 	fn an_entry_without_mime_types_handles_nothing() {
-		let root = std::env::temp_dir().join(format!(
-			"hishell-platform-mime-{}",
-			std::process::id()
-		));
+		let root =
+			std::env::temp_dir().join(format!("hishell-platform-mime-{}", std::process::id()));
 		std::fs::create_dir_all(&root).unwrap();
 		let file = root.join("plain.desktop");
 		std::fs::write(

@@ -328,6 +328,7 @@ pub fn run_with(
 				outcome.cancelled = true;
 				return outcome;
 			}
+			#[cfg(not(target_os = "android"))]
 			match trash::delete_all(paths) {
 				Ok(()) => outcome.succeeded.extend(paths.iter().cloned()),
 				Err(error) => {
@@ -335,6 +336,14 @@ pub fn run_with(
 						fail(&mut outcome, path, OpError::Io(error.to_string()));
 					}
 				}
+			}
+			#[cfg(target_os = "android")]
+			for path in paths {
+				fail(
+					&mut outcome,
+					path,
+					OpError::Unsupported(String::from("trash is not available on Android")),
+				);
 			}
 		}
 		Op::Delete { paths } => {
