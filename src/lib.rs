@@ -25,6 +25,7 @@ pub mod item;
 pub mod jobs;
 pub mod layout;
 pub mod location;
+pub mod music;
 pub mod navigation;
 pub mod ops;
 pub mod path;

@@ -71,6 +71,10 @@ const RESULT_TTL: Duration = Duration::from_secs(120);
 /// version and are regenerated once.
 const CACHE_VERSION: u32 = 5;
 
+/// Sentinel `Exec` for the built-in music generator. No external command is
+/// spawned; the worker reads the track descriptor through [`crate::music`].
+const MUSIC_EXEC: &str = "hishell-internal-music";
+
 #[derive(Clone, Debug)]
 struct Generator {
 	mime_types: Vec<String>,
@@ -84,6 +88,7 @@ struct Generator {
 #[derive(Clone, Debug, Default)]
 pub struct Generated {
 	pub name: Option<String>,
+	pub comment: Option<String>,
 	pub icon: Option<String>,
 	/// The generated entry's `[Topscreen] IconArt=`, when it names one. This
 	/// is the bare label art, separate from the file view's card drawing.
@@ -122,6 +127,7 @@ struct State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 static GENERATORS: OnceLock<Vec<Generator>> = OnceLock::new();
+static CACHE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Bumped whenever a worker publishes a result. A directory compares this with
 /// the value it last applied, so the model is only inspected when there is
@@ -181,11 +187,20 @@ fn generator_dirs() -> Vec<PathBuf> {
 
 /// The generated-descriptor cache. It is also a descriptor root in
 /// [`crate::descriptor`], so a cached entry needs no special lookup.
+///
+/// A host with no XDG cache directory (Android, for example) can point this at
+/// its own writable cache before scanning.
 pub fn cache_root() -> PathBuf {
-	dirs::cache_dir()
-		.unwrap_or_else(|| PathBuf::from("/tmp"))
-		.join("hishell")
-		.join("descriptors")
+	CACHE_ROOT_OVERRIDE.get().cloned().unwrap_or_else(|| {
+		dirs::cache_dir()
+			.unwrap_or_else(|| PathBuf::from("/tmp"))
+			.join("hishell")
+			.join("descriptors")
+	})
+}
+
+pub fn set_cache_root(path: PathBuf) {
+	let _ = CACHE_ROOT_OVERRIDE.set(path);
 }
 
 pub(crate) fn command_available(name: &str) -> bool {
@@ -221,6 +236,13 @@ fn load_generators() -> &'static Vec<Generator> {
 				}
 			}
 		}
+		// The built-in music descriptor is the fallback for audio; a user-installed
+		// generator placed earlier in the list can still override it.
+		out.push(Generator {
+			mime_types: vec![String::from("audio/*")],
+			exec: String::from(MUSIC_EXEC),
+			icon: Some(String::from("audio-x-generic")),
+		});
 		out
 	})
 }
@@ -511,7 +533,9 @@ fn generate(job: &Job) -> Result<Generated, String> {
 		fs::create_dir_all(parent).map_err(|error| error.to_string())?;
 	}
 
-	if !run_generator(&job.exec, &job.src, &out, &job.mime) {
+	if job.exec == MUSIC_EXEC {
+		generate_music(&job.src, &out, &job.mime)?;
+	} else if !run_generator(&job.exec, &job.src, &out, &job.mime) {
 		return Err(format!("generator failed for {}", job.src.display()));
 	}
 
@@ -522,9 +546,68 @@ fn generate(job: &Job) -> Result<Generated, String> {
 
 	Ok(Generated {
 		name: entry.name.filter(|name| !name.trim().is_empty()),
+		comment: entry.comment.filter(|comment| !comment.trim().is_empty()),
 		icon,
 		icon_art: topscreen_icon_art(&out),
 	})
+}
+
+/// Write the descriptor for an audio file from its tags: the track title is the
+/// item name, the artist and album form the comment, and embedded cover art is
+/// extracted beside the entry and referenced as the icon.
+fn generate_music(src: &Path, out: &Path, mime: &str) -> Result<(), String> {
+	let descriptor = crate::music::read(src)
+		.ok_or_else(|| format!("unreadable music descriptor for {}", src.display()))?;
+	let artwork = descriptor.artwork.as_deref().and_then(|bytes| {
+		let extension = infer::get(bytes)?.extension();
+		let path = out.with_extension(extension);
+		fs::write(&path, bytes).ok()?;
+		Some(path)
+	});
+	let name = if descriptor.title.is_empty() {
+		src.file_stem()
+			.and_then(|stem| stem.to_str())
+			.unwrap_or_default()
+			.to_string()
+	} else {
+		descriptor.title.clone()
+	};
+	let comment = match (descriptor.artist.is_empty(), descriptor.album.is_empty()) {
+		(false, false) => format!("{} — {}", descriptor.artist, descriptor.album),
+		(false, true) => descriptor.artist.clone(),
+		(true, false) => descriptor.album.clone(),
+		(true, true) => String::new(),
+	};
+
+	let mut text = String::from("[Desktop Entry]\nType=File\n");
+	text.push_str(&format!("Path={}\n", escape_value(&src.to_string_lossy())));
+	text.push_str(&format!("Name={}\n", escape_value(&name)));
+	if !comment.is_empty() {
+		text.push_str(&format!("Comment={}\n", escape_value(&comment)));
+	}
+	text.push_str(&format!("MimeType={}\n", escape_value(mime)));
+	if let Some(artwork) = &artwork {
+		let icon = escape_value(&artwork.to_string_lossy());
+		text.push_str(&format!("Icon={icon}\n"));
+		text.push_str(&format!("\n[Topscreen]\nIconArt={icon}\n"));
+	} else {
+		text.push_str("Icon=audio-x-generic\n");
+	}
+
+	let tmp = out.with_extension("desktop.tmp");
+	fs::write(&tmp, text).map_err(|error| error.to_string())?;
+	fs::rename(&tmp, out).map_err(|error| {
+		let _ = fs::remove_file(&tmp);
+		error.to_string()
+	})
+}
+
+fn escape_value(value: &str) -> String {
+	value
+		.replace('\\', "\\\\")
+		.replace('\n', "\\n")
+		.replace('\r', "\\r")
+		.replace('\t', "\\t")
 }
 
 /// Read the generated entry's `[Topscreen] IconArt=`. The banner needs the
@@ -796,7 +879,7 @@ pub fn icon_ref(icon: &str) -> IconRef {
 
 #[cfg(test)]
 mod tests {
-	use super::{expand_exec, icon_file_present, mime_matches, parse_generator};
+	use super::{expand_exec, generate_music, icon_file_present, mime_matches, parse_generator};
 	use crate::entry::Entry;
 	use std::fs;
 	use std::path::Path;
@@ -895,5 +978,43 @@ mod tests {
 		assert!(expanded.contains("'/cache/out.desktop'"));
 		assert!(expanded.contains("'application/x-test'"));
 		assert!(expanded.ends_with(" %"));
+	}
+
+	#[test]
+	fn music_generator_writes_the_track_name_and_placeholder_icon() {
+		let dir =
+			std::env::temp_dir().join(format!("hishell-descriptor-music-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let source = dir.join("A Track.wav");
+		fs::write(&source, silent_wav()).unwrap();
+		let out = dir.join("entry.desktop");
+
+		generate_music(&source, &out, "audio/wav").unwrap();
+		let text = fs::read_to_string(&out).unwrap();
+		assert!(text.contains("Name=A Track"));
+		assert!(text.contains("MimeType=audio/wav"));
+		assert!(text.contains("Icon=audio-x-generic"));
+		assert!(text.contains(&format!("Path={}", source.display())));
+
+		fs::remove_dir_all(dir).unwrap();
+	}
+
+	fn silent_wav() -> Vec<u8> {
+		let samples = 8000u32 * 2;
+		let mut wav = Vec::new();
+		wav.extend_from_slice(b"RIFF");
+		wav.extend_from_slice(&(36 + samples).to_le_bytes());
+		wav.extend_from_slice(b"WAVEfmt ");
+		wav.extend_from_slice(&16u32.to_le_bytes());
+		wav.extend_from_slice(&1u16.to_le_bytes());
+		wav.extend_from_slice(&1u16.to_le_bytes());
+		wav.extend_from_slice(&8000u32.to_le_bytes());
+		wav.extend_from_slice(&16000u32.to_le_bytes());
+		wav.extend_from_slice(&2u16.to_le_bytes());
+		wav.extend_from_slice(&16u16.to_le_bytes());
+		wav.extend_from_slice(b"data");
+		wav.extend_from_slice(&samples.to_le_bytes());
+		wav.resize(wav.len() + samples as usize, 0);
+		wav
 	}
 }

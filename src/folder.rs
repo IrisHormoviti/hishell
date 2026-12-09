@@ -215,9 +215,7 @@ impl Folder {
 				&& crate::appimage::is_appimage(&raw.path))
 			.then(|| crate::appimage::entry(&raw.path))
 			.flatten();
-			let generated_entry = (cfg!(not(target_os = "android"))
-				&& options.read_entries
-				&& raw.fs_kind == FsKind::File)
+			let generated_entry = (options.read_entries && raw.fs_kind == FsKind::File)
 				.then(|| {
 					crate::descriptor_generator::request_with_mime(
 						&raw.path,
@@ -226,7 +224,7 @@ impl Folder {
 					)
 				})
 				.flatten();
-			let generated = (cfg!(not(target_os = "android")) && raw.fs_kind == FsKind::File)
+			let generated = (raw.fs_kind == FsKind::File)
 				.then(|| crate::descriptor_generator::result_for(&raw.path.to_string_lossy()))
 				.flatten();
 			// The default icon is `./.icon` for every entry, so a folder uses
@@ -300,6 +298,7 @@ impl Folder {
 					.and_then(|entry| entry.comment.clone())
 					.or_else(|| descriptor.as_ref().and_then(|entry| entry.comment.clone()))
 					.or_else(|| appimage.as_ref().and_then(|entry| entry.comment.clone()))
+					.or_else(|| generated.as_ref().and_then(|entry| entry.comment.clone()))
 					.unwrap_or_default(),
 				path: raw.path.clone(),
 				entry_path: entry.map(|entry| entry.path.clone()),
