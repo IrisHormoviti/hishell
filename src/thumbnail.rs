@@ -120,7 +120,7 @@ fn is_image(path: &Path) -> bool {
 		.is_some_and(|extension| {
 			matches!(
 				extension.to_ascii_lowercase().as_str(),
-				"png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tiff"
+				"png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tiff" | "avif"
 			)
 		})
 }
