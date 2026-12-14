@@ -923,6 +923,7 @@ mod tests {
 			path: std::path::PathBuf::new(),
 			entry_type: None,
 			target: None,
+			url: None,
 			mime: None,
 			name: None,
 			open_label: None,

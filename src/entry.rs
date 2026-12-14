@@ -62,6 +62,8 @@ pub struct Entry {
 	pub entry_type: Option<EntryType>,
 	/// `Path=` or a file `URL=`, resolved against the entry file.
 	pub target: Option<PathBuf>,
+	/// A non-file `URL=` on a `Type=Link` entry.
+	pub url: Option<String>,
 	pub mime: Option<String>,
 	pub name: Option<String>,
 	/// The label OPEN shows for this handler, e.g. `View` for an image
@@ -124,13 +126,19 @@ impl Entry {
 		};
 
 		let mut target = None;
+		let mut url = None;
 		if let Some(value) = string("Path").filter(|value| !value.is_empty()) {
 			target = Some(resolve_entry_path(path, &value));
-		} else if let Some(value) = string("URL").filter(|value| !value.is_empty()) {
+		} else if let Some(value) = string("URL").filter(|value| !value.trim().is_empty()) {
+			let value = value.trim();
 			if let Some(rest) = value.strip_prefix("file://") {
 				target = Some(PathBuf::from(rest));
 			} else if value.starts_with('/') {
 				target = Some(PathBuf::from(value));
+			} else if entry_type == Some(EntryType::Link)
+				&& crate::platform::mime_for_uri(value).is_some()
+			{
+				url = Some(value.to_string());
 			} else {
 				diagnostics.push(diagnostic(path, "only file URLs are supported"));
 			}
@@ -174,6 +182,7 @@ impl Entry {
 			path: path.to_path_buf(),
 			entry_type,
 			target,
+			url,
 			mime: string("MimeType").filter(|value| !value.is_empty()),
 			name: string("Name").filter(|name| !name.is_empty()),
 			open_label: string("OpenLabel").filter(|label| !label.trim().is_empty()),
@@ -201,15 +210,25 @@ impl Entry {
 	/// Expand the entry's `Exec=` field codes. `file` fills `%f`/`%u`; the
 	/// entry path fills `%k` and the entry name fills `%c`.
 	pub fn exec_args(&self, file: Option<&Path>) -> Result<Vec<String>, String> {
+		let target = file.map(|path| path.to_string_lossy().into_owned());
+		self.exec_args_for_target(target.as_deref())
+	}
+
+	/// Expand the entry's `Exec=` field codes for a URI handled by the entry.
+	pub fn exec_args_for_uri(&self, uri: &str) -> Result<Vec<String>, String> {
+		self.exec_args_for_target(Some(uri))
+	}
+
+	fn exec_args_for_target(&self, target: Option<&str>) -> Result<Vec<String>, String> {
 		let exec = self
 			.exec
 			.as_deref()
 			.filter(|exec| !exec.trim().is_empty())
 			.ok_or_else(|| String::from("entry has no Exec"))?;
-		self.exec_args_from(exec, file)
+		self.exec_args_from(exec, target)
 	}
 
-	fn exec_args_from(&self, exec: &str, file: Option<&Path>) -> Result<Vec<String>, String> {
+	fn exec_args_from(&self, exec: &str, target: Option<&str>) -> Result<Vec<String>, String> {
 		let tokens = tokenize_exec(exec)?;
 		let mut args = Vec::new();
 		for token in tokens {
@@ -232,8 +251,8 @@ impl Entry {
 					Some('c') => expanded.push_str(self.name.as_deref().unwrap_or_default()),
 					Some('k') => expanded.push_str(&self.path.to_string_lossy()),
 					Some('f' | 'F' | 'u' | 'U') => {
-						if let Some(file) = file {
-							expanded.push_str(&file.to_string_lossy());
+						if let Some(target) = target {
+							expanded.push_str(target);
 						}
 					}
 					Some('d' | 'D' | 'n' | 'N' | 'v' | 'm' | 'i') => {}
@@ -559,6 +578,60 @@ mod tests {
 		assert_eq!(entry.entry_type, Some(EntryType::Application));
 		assert_eq!(entry.exec.as_deref(), Some("ride %f"));
 		assert!(!entry.hidden);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn a_link_entry_and_its_icon_are_read() {
+		let root = window("link");
+		let path = root.join("web.desktop");
+		std::fs::write(
+			&path,
+			"[Desktop Entry]\nType=Link\nName=Example\nURL=https://example.com/page\nIcon=web-browser\n",
+		)
+		.unwrap();
+		let entry = Entry::read(&path, FsKind::File).unwrap();
+		assert_eq!(entry.entry_type, Some(EntryType::Link));
+		assert_eq!(entry.url.as_deref(), Some("https://example.com/page"));
+		assert_eq!(entry.target, None);
+		assert!(entry.diagnostics.is_empty());
+		assert_eq!(
+			entry.icon_ref(),
+			Some(IconRef::Theme(String::from("web-browser")))
+		);
+
+		let art = root.join("site.svg");
+		std::fs::write(&art, "<svg/>").unwrap();
+		std::fs::write(
+			&path,
+			"[Desktop Entry]\nType=Link\nName=Example\nURL=https://example.com/\nIcon=./site.svg\n",
+		)
+		.unwrap();
+		let entry = Entry::read(&path, FsKind::File).unwrap();
+		assert_eq!(entry.icon_ref(), Some(IconRef::Path(art)));
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn exec_args_expand_a_uri() {
+		let root = window("uri");
+		let path = root.join("browser.desktop");
+		std::fs::write(
+			&path,
+			"[Desktop Entry]\nType=Application\nName=Browser\nExec=browser %f %u\n",
+		)
+		.unwrap();
+		let entry = Entry::read(&path, FsKind::File).unwrap();
+		assert_eq!(
+			entry
+				.exec_args_for_uri("https://example.com/a?b=1")
+				.unwrap(),
+			vec![
+				"browser",
+				"https://example.com/a?b=1",
+				"https://example.com/a?b=1"
+			]
+		);
 		std::fs::remove_dir_all(root).unwrap();
 	}
 

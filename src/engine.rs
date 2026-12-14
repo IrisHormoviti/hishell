@@ -299,6 +299,13 @@ impl Engine {
 		!self.provider_owned(item) && folder_takes_writes(parent)
 	}
 
+	/// Whether another folder may hold a link to this item. A link only reads
+	/// the source path, so an item in a read-only or provider-owned folder is
+	/// linkable as long as it exists on disk.
+	pub fn item_linkable(&self, item: &Item) -> bool {
+		std::fs::symlink_metadata(&item.path).is_ok()
+	}
+
 	/// Whether the item's own name may change.
 	///
 	/// An entry the image installed keeps its name even though it may be moved:
@@ -1073,6 +1080,11 @@ impl Engine {
 		self.platform.apps.as_ref()?.default_app(path)
 	}
 
+	/// The application the platform has configured to handle a URI, if any.
+	pub fn default_app_for_uri(&self, uri: &str) -> Option<crate::platform::AppEntry> {
+		self.platform.apps.as_ref()?.default_app_for_uri(uri)
+	}
+
 	/// Whether OPEN has something to do for `item`: start an app or a control,
 	/// navigate, or hand it to the frontend because no handler is registered.
 	///
@@ -1091,7 +1103,8 @@ impl Engine {
 		) {
 			return true;
 		}
-		if matches!(item.kind, crate::item::ItemKind::Link) && item.target.is_some() {
+		if item.kind == crate::item::ItemKind::Link && (item.target.is_some() || item.url.is_some())
+		{
 			return true;
 		}
 		if item.fs_kind == crate::item::FsKind::Directory {
@@ -1129,6 +1142,21 @@ impl Engine {
 						record_history: true,
 					};
 					return self.dispatch(Command::Navigate(request));
+				}
+				if let Some(url) = &item.url {
+					let apps = self.platform.apps.clone();
+					if let Some(apps) = apps
+						&& let Some(app) = apps.default_app_for_uri(url)
+					{
+						return self.dispatch(Command::Launch(LaunchRequest::Uri {
+							uri: url.clone(),
+							item: item.path.clone(),
+							app: crate::execution::AppId(app.path.to_string_lossy().into_owned()),
+						}));
+					}
+					return Ok(outcome(vec![Effect::Frontend(FrontendRequest::OpenUri(
+						url.clone(),
+					))]));
 				}
 			}
 			crate::item::ItemKind::Directory | crate::item::ItemKind::File => {}
@@ -2057,6 +2085,74 @@ mod tests {
 		assert_eq!(item.title, "Ride");
 		assert_eq!(item.kind, crate::item::ItemKind::Application);
 		assert_eq!(item.icon, crate::item::IconRef::Theme(String::from("ride")));
+		std::fs::remove_dir_all(path).unwrap();
+	}
+
+	#[test]
+	fn a_web_link_opens_with_its_scheme_handler() {
+		struct UrlHandler(PathBuf);
+		impl crate::platform::AppCatalog for UrlHandler {
+			fn apps_for(&self, _path: &Path) -> Vec<crate::platform::AppEntry> {
+				Vec::new()
+			}
+			fn default_app(&self, _path: &Path) -> Option<crate::platform::AppEntry> {
+				None
+			}
+			fn default_app_for_uri(&self, uri: &str) -> Option<crate::platform::AppEntry> {
+				(uri.starts_with("https://")).then(|| crate::platform::AppEntry {
+					id: crate::execution::AppId(String::from("browser")),
+					name: String::from("Browser"),
+					icon: None,
+					path: self.0.clone(),
+					open_label: None,
+				})
+			}
+			fn set_default(
+				&self,
+				_mime: &str,
+				_app: &crate::execution::AppId,
+			) -> Result<(), crate::platform::PlatformError> {
+				Ok(())
+			}
+		}
+
+		let path = temp_folder("web-link");
+		let browser = path.join("browser.desktop");
+		std::fs::write(
+			&browser,
+			"[Desktop Entry]\nType=Application\nName=Browser\nExec=browser %f\n",
+		)
+		.unwrap();
+		let link = path.join("site.desktop");
+		std::fs::write(
+			&link,
+			"[Desktop Entry]\nType=Link\nName=Example\nURL=https://example.com/\nIcon=web-browser\n",
+		)
+		.unwrap();
+		let mut deps = Deps::default();
+		deps.spawner = Some(Arc::new(AcceptAll));
+		deps.platform.apps = Some(Arc::new(UrlHandler(browser)));
+		let mut engine = Engine::open_with(
+			&path,
+			OpenOptions {
+				deps,
+				..OpenOptions::default()
+			},
+		)
+		.unwrap();
+		let item = engine.item_at(&link).unwrap().clone();
+		assert_eq!(item.kind, ItemKind::Link);
+		assert_eq!(item.url.as_deref(), Some("https://example.com/"));
+		assert_eq!(
+			item.icon,
+			crate::item::IconRef::Theme(String::from("web-browser"))
+		);
+		assert!(engine.can_open(&item));
+		let outcome = engine.dispatch(Command::Invoke(ActionId::OPEN)).unwrap();
+		assert!(matches!(
+			outcome.effects.first(),
+			Some(Effect::Launch(LaunchOutcome::Started))
+		));
 		std::fs::remove_dir_all(path).unwrap();
 	}
 
@@ -3437,6 +3533,7 @@ mod tests {
 		let generated = engine.item_at(&device).unwrap().clone();
 		assert!(generated.generated);
 		assert!(!engine.item_movable(&generated));
+		assert!(engine.item_linkable(&generated));
 		assert!(!engine.item_renamable(&generated));
 		assert!(!engine.item_removable(&generated));
 		assert!(!engine.item_editable(&generated));

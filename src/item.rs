@@ -93,8 +93,10 @@ pub struct Item {
 	/// The entry has a removal of its own (`Destroy=`), or it is not
 	/// generated. A generated entry without one has no file to remove.
 	pub destroyable: bool,
-	/// The target of a `Type=Link` entry.
+	/// The filesystem target of a `Type=Link` entry.
 	pub target: Option<PathBuf>,
+	/// The URI target of a `Type=Link` entry that is not a local path.
+	pub url: Option<String>,
 	pub fs_kind: FsKind,
 	pub kind: ItemKind,
 	pub mime: Option<String>,

@@ -304,6 +304,7 @@ mod tests {
 			generated: false,
 			destroyable: true,
 			target: None,
+			url: None,
 			fs_kind: FsKind::File,
 			kind: ItemKind::File,
 			mime: Some(String::from("image/png")),

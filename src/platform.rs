@@ -58,6 +58,16 @@ pub trait Launcher: Send + Sync {
 pub trait AppCatalog: Send + Sync {
 	fn apps_for(&self, path: &Path) -> Vec<AppEntry>;
 	fn default_app(&self, path: &Path) -> Option<AppEntry>;
+	/// Applications that handle a URI, matched through its `x-scheme-handler/`.
+	fn apps_for_uri(&self, uri: &str) -> Vec<AppEntry> {
+		let _ = uri;
+		Vec::new()
+	}
+	/// The default application for a URI, matched through its scheme handler.
+	fn default_app_for_uri(&self, uri: &str) -> Option<AppEntry> {
+		let _ = uri;
+		None
+	}
 	fn set_default(&self, mime: &str, app: &AppId) -> Result<(), PlatformError>;
 }
 
@@ -177,12 +187,26 @@ fn resolved_mime(path: &Path) -> String {
 		})
 }
 
+/// The MIME type a URI selects through its scheme, for `x-scheme-handler/`.
+pub fn mime_for_uri(uri: &str) -> Option<String> {
+	let uri = uri.trim();
+	let (scheme, _) = uri.split_once(':')?;
+	let mut chars = scheme.chars();
+	let first = chars.next()?;
+	if !first.is_ascii_alphabetic()
+		|| !chars.all(|character| {
+			character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+		}) {
+		return None;
+	}
+	Some(format!("x-scheme-handler/{}", scheme.to_ascii_lowercase()))
+}
+
 #[derive(Default)]
 pub struct FreeDesktopApps;
 
-impl AppCatalog for FreeDesktopApps {
-	fn apps_for(&self, path: &Path) -> Vec<AppEntry> {
-		let mime = resolved_mime(path);
+impl FreeDesktopApps {
+	pub fn apps_for_mime(&self, mime: &str) -> Vec<AppEntry> {
 		let mut apps = Vec::new();
 		for (id, entry_path, fs_kind) in application_entries() {
 			let Some(entry) = Entry::read(&entry_path, fs_kind) else {
@@ -194,7 +218,7 @@ impl AppCatalog for FreeDesktopApps {
 			if entry.entry_type != Some(EntryType::Application) {
 				continue;
 			}
-			if !mime_matches(&entry, &mime) {
+			if !mime_matches(&entry, mime) {
 				continue;
 			}
 			apps.push(app_entry(&id, &entry));
@@ -202,13 +226,12 @@ impl AppCatalog for FreeDesktopApps {
 		apps
 	}
 
-	fn default_app(&self, path: &Path) -> Option<AppEntry> {
-		let mime = resolved_mime(path);
+	pub fn default_app_for_mime(&self, mime: &str) -> Option<AppEntry> {
 		// A default can name an entry that is no longer installed (a core that
 		// was renamed or removed). Keep looking through the lists instead of
 		// stopping at the first name: the generated core list in the data
 		// directories is the next fallback.
-		for id in default_applications(&mime) {
+		for id in default_applications(mime) {
 			if let Some(entry) = application_entry(&id) {
 				return Some(entry);
 			}
@@ -217,22 +240,9 @@ impl AppCatalog for FreeDesktopApps {
 		// still a handler, so OPEN uses it instead of reporting that nothing
 		// can open the file. NoDisplay only hides an entry from the menus; it
 		// does not stop it from being the association.
-		self.handlers_for(&mime).into_iter().next()
+		self.handlers_for(mime).into_iter().next()
 	}
 
-	fn set_default(&self, mime: &str, app: &AppId) -> Result<(), PlatformError> {
-		if mime.is_empty() || app.0.is_empty() {
-			return Err(PlatformError::Unsupported(String::from(
-				"empty mime or application",
-			)));
-		}
-		let path = config_home().join("mimeapps.list");
-		crate::config_parser::ConfigParser::set_value(&path, "Default Applications", mime, &app.0);
-		Ok(())
-	}
-}
-
-impl FreeDesktopApps {
 	/// Every application that declares `mime`, including NoDisplay entries.
 	/// A NoDisplay core is hidden from the menus but still handles its ROMs.
 	fn handlers_for(&self, mime: &str) -> Vec<AppEntry> {
@@ -250,6 +260,37 @@ impl FreeDesktopApps {
 			handlers.push(app_entry(&id, &entry));
 		}
 		handlers
+	}
+}
+
+impl AppCatalog for FreeDesktopApps {
+	fn apps_for(&self, path: &Path) -> Vec<AppEntry> {
+		self.apps_for_mime(&resolved_mime(path))
+	}
+
+	fn default_app(&self, path: &Path) -> Option<AppEntry> {
+		self.default_app_for_mime(&resolved_mime(path))
+	}
+
+	fn apps_for_uri(&self, uri: &str) -> Vec<AppEntry> {
+		mime_for_uri(uri)
+			.map(|mime| self.apps_for_mime(&mime))
+			.unwrap_or_default()
+	}
+
+	fn default_app_for_uri(&self, uri: &str) -> Option<AppEntry> {
+		mime_for_uri(uri).and_then(|mime| self.default_app_for_mime(&mime))
+	}
+
+	fn set_default(&self, mime: &str, app: &AppId) -> Result<(), PlatformError> {
+		if mime.is_empty() || app.0.is_empty() {
+			return Err(PlatformError::Unsupported(String::from(
+				"empty mime or application",
+			)));
+		}
+		let path = config_home().join("mimeapps.list");
+		crate::config_parser::ConfigParser::set_value(&path, "Default Applications", mime, &app.0);
+		Ok(())
 	}
 }
 
@@ -445,6 +486,20 @@ fn config_home() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_uri_selects_its_scheme_handler() {
+		assert_eq!(
+			mime_for_uri("https://example.com/a").as_deref(),
+			Some("x-scheme-handler/https")
+		);
+		assert_eq!(
+			mime_for_uri("MAILTO:someone@example.com").as_deref(),
+			Some("x-scheme-handler/mailto")
+		);
+		assert_eq!(mime_for_uri("not a uri"), None);
+		assert_eq!(mime_for_uri(":no-scheme"), None);
+	}
 
 	#[test]
 	fn mime_uses_the_extension_table() {

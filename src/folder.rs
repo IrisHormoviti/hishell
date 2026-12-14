@@ -305,6 +305,7 @@ impl Folder {
 				generated: entry.is_some_and(|entry| entry.generated),
 				destroyable: entry.is_none_or(|entry| entry.is_destroyable()),
 				target: entry.and_then(|entry| entry.target.clone()),
+				url: entry.and_then(|entry| entry.url.clone()),
 				fs_kind: raw.fs_kind,
 				kind: entry
 					.map(|entry| entry.item_kind(raw.fs_kind))

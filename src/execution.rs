@@ -33,6 +33,13 @@ pub enum LaunchRequest {
 		path: PathBuf,
 		app: AppId,
 	},
+	/// Open a URI with the application registered for its scheme. `item` is
+	/// the link or file the user activated.
+	Uri {
+		uri: String,
+		item: PathBuf,
+		app: AppId,
+	},
 	/// Run a folder's `[Radio] Exec` after a choice is selected. `%v`, `%n`
 	/// and `%p` expand to the value, display name and path.
 	Radio {
@@ -419,14 +426,21 @@ impl Execution {
 				let Some(entry) = Entry::read(&entry_path, kind) else {
 					return Err(LaunchError::NotExecutable(path));
 				};
-				self.entry_request(&entry, &path, None)
+				self.entry_request(&entry, &path, None, None)
 			}
 			LaunchRequest::App { path, app } => {
 				let entry_path = PathBuf::from(&app.0);
 				let Some(entry) = Entry::read(&entry_path, FsKind::File) else {
 					return Err(LaunchError::NotFound(entry_path));
 				};
-				self.entry_request(&entry, &entry_path, Some(&path))
+				self.entry_request(&entry, &entry_path, Some(&path), None)
+			}
+			LaunchRequest::Uri { uri, item, app } => {
+				let entry_path = PathBuf::from(&app.0);
+				let Some(entry) = Entry::read(&entry_path, FsKind::File) else {
+					return Err(LaunchError::NotFound(entry_path));
+				};
+				self.entry_request(&entry, &item, None, Some(&uri))
 			}
 			LaunchRequest::Radio {
 				exec,
@@ -506,6 +520,7 @@ impl Execution {
 		entry: &Entry,
 		item: &Path,
 		file: Option<&Path>,
+		uri: Option<&str>,
 	) -> Result<SpawnRequest, LaunchError> {
 		let file = match entry.entry_type {
 			Some(EntryType::Application) | Some(EntryType::Radio) => file.map(Path::to_path_buf),
@@ -518,9 +533,11 @@ impl Execution {
 				return Err(LaunchError::NotExecutable(item.to_path_buf()));
 			}
 		};
-		let args = entry
-			.exec_args(file.as_deref())
-			.map_err(LaunchError::Exec)?;
+		let args = match uri {
+			Some(uri) => entry.exec_args_for_uri(uri),
+			None => entry.exec_args(file.as_deref()),
+		}
+		.map_err(LaunchError::Exec)?;
 		let Some(program) = args.first().cloned() else {
 			return Err(LaunchError::Exec(String::from("empty Exec")));
 		};
@@ -803,6 +820,34 @@ mod tests {
 			spawned[0].1.announce,
 			"an application launch reaches the compositor"
 		);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn a_uri_launch_passes_the_uri_to_the_handler() {
+		let root = tree("uri");
+		let entry = root.join("browser.desktop");
+		std::fs::write(
+			&entry,
+			"[Desktop Entry]\nType=Application\nName=Browser\nExec=browser %f\n",
+		)
+		.unwrap();
+		let spawner = Arc::new(FakeSpawner::default());
+		let mut execution = Execution::new(None, spawner.clone(), Arc::new(SystemClock));
+		let link = root.join("example.desktop");
+		let outcome = execution
+			.request(LaunchRequest::Uri {
+				uri: String::from("https://example.com/watch?v=1"),
+				item: link.clone(),
+				app: AppId(entry.to_string_lossy().into_owned()),
+			})
+			.unwrap();
+		assert_eq!(outcome, LaunchOutcome::Started);
+		let spawned = spawner.spawned.lock().unwrap();
+		assert_eq!(spawned.len(), 1);
+		assert_eq!(spawned[0].1.program, "browser");
+		assert_eq!(spawned[0].1.args, vec!["https://example.com/watch?v=1"]);
+		assert_eq!(spawned[0].1.item, link);
 		std::fs::remove_dir_all(root).unwrap();
 	}
 

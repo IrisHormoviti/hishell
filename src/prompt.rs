@@ -50,6 +50,7 @@ pub enum Notice {
 pub enum FrontendRequest {
 	Action(ActionId),
 	OpenPath(PathBuf),
+	OpenUri(String),
 	ViewSettings,
 	EditPath,
 	ShowShortcuts,
