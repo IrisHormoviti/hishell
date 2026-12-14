@@ -544,110 +544,140 @@ pub enum ViewSpec {
 /// Resolves the grid from the folder config and the measurements the frontend
 /// supplies.
 pub fn grid_spec(config: &Config, request: &ViewRequest) -> GridSpec {
-	let gap = request.metrics.small_spacing;
 	let small = request.metrics.small_spacing;
 	let grid_unit = request.metrics.grid_unit;
 	let horizontal = config.scroll_horizontal;
 	let beside = config.show_labels && config.labels_beside_icons;
-	let labels = LabelSpec {
-		show: config.show_labels,
-		beside,
-		show_filename: config.label_text == LabelText::Filename,
-		height: request.metrics.label_height.ceil() + small,
-	};
+	let gap = if !config.show_labels { 0.0 } else { small };
+	let base_label_height = request.metrics.label_height.ceil() + small;
 
 	let bar = if horizontal {
 		request.viewport.horizontal_scrollbar
 	} else {
 		request.viewport.vertical_scrollbar
 	};
-	// The axis the grid may fill, and the same axis after the outer gap. A
-	// frontend that draws no scrollbar asks for none and gets the whole axis.
+	// The axis the grid may fill, and the cross axis. A frontend that draws no
+	// scrollbar asks for none and gets the whole axis.
 	let main_axis = ((if horizontal {
 		request.viewport.height
 	} else {
 		request.viewport.width
 	}) - bar)
 		.max(1.0);
-	let main = (main_axis - gap).max(1.0);
-
-	let padding = if beside || !config.show_labels {
-		small * 2.0
-	} else if horizontal {
-		labels.height
-	} else {
-		small * 2.0
-	};
-
-	let (sizing, lines, icon_size) = match config.grid_sizing() {
-		GridSizing::FixedLines { lines } => {
-			let lines = lines as f64;
-			// A single line has no inter-line gaps or outer bands to leave: it
-			// owns the whole axis, so its icons track the viewport height.
-			let cell = if lines <= 1.0 {
-				main_axis
-			} else {
-				main / lines - gap
-			};
-			// Labels below the icon take two lines. In a vertical view the
-			// label sits under the icon on the scrolling axis, so trim the
-			// icon to keep the row compact. In a horizontal view the label
-			// space is already part of `padding`; trimming it again leaves
-			// only a sliver of icon.
-			let label_trim = if config.show_labels && !beside && !horizontal {
-				labels.height
-			} else {
-				0.0
-			};
-			let icon = (cell - padding - label_trim).clamp(16.0, 256.0);
-			(
-				GridSizing::FixedLines { lines: lines as u8 },
-				lines as u8,
-				icon,
-			)
-		}
-		GridSizing::FixedIcon { icon_size } => {
-			let icon = icon_size as f64;
-			let pitch = icon + padding + gap;
-			// The line count is derived from the viewport, so a small fixed
-			// icon can need far more than the eight lines the explicit Lines
-			// mode allows. Capping it at eight left the block centred in a
-			// wide pane with empty bands on both sides.
-			let lines = (((main + gap) / pitch).floor() as i64).clamp(1, 255) as u8;
-			(GridSizing::FixedIcon { icon_size }, lines, icon)
-		}
-	};
-
-	let cell = if beside {
-		Size::new(
-			(grid_unit * 10.0).max(icon_size + grid_unit * 7.0 + grid_unit * 2.0),
-			(grid_unit * 2.0).max(icon_size + small * 2.0),
-		)
-	} else if config.show_labels {
-		Size::new(icon_size + small * 2.0, icon_size + labels.height)
-	} else {
-		Size::new(icon_size + small * 2.0, icon_size + small * 2.0)
-	};
-
-	// The scrolling axis has no `Lines` input, so its cell is derived from
-	// the icon. Stretch it until a whole number of cells spans the pane:
-	// scrolling then moves between columns/rows instead of exposing a sliver
-	// of the next one at the edge.
-	let scroll_main = if horizontal {
+	let cross_axis = (if horizontal {
 		request.viewport.width
 	} else {
 		request.viewport.height
-	}
+	})
 	.max(1.0);
+
+	let (sizing, lines, cell, icon_size, label_height) = if beside {
+		let padding = small * 2.0;
+		let main = (main_axis - gap).max(1.0);
+		let (sizing, lines, icon_size) = match config.grid_sizing() {
+			GridSizing::FixedLines { lines } => {
+				let lines = lines as f64;
+				let cell = if lines <= 1.0 {
+					main_axis
+				} else {
+					main / lines - gap
+				};
+				let icon = (cell - padding).clamp(16.0, 256.0);
+				(
+					GridSizing::FixedLines { lines: lines as u8 },
+					lines as u8,
+					icon,
+				)
+			}
+			GridSizing::FixedIcon { icon_size } => {
+				let icon = icon_size as f64;
+				let pitch = icon + padding + gap;
+				let lines = (((main + gap) / pitch).floor() as i64).clamp(1, 255) as u8;
+				(GridSizing::FixedIcon { icon_size }, lines, icon)
+			}
+		};
+		let cell = Size::new(
+			(grid_unit * 10.0).max(icon_size + grid_unit * 7.0 + grid_unit * 2.0),
+			(grid_unit * 2.0).max(icon_size + small * 2.0),
+		);
+		let scroll_cell = if horizontal { cell.width } else { cell.height };
+		let scroll_count =
+			(((cross_axis + gap) / (scroll_cell + gap)).floor() as i64).clamp(1, 255) as u32;
+		let fitted = ((cross_axis + gap) / scroll_count as f64 - gap).max(1.0);
+		let cell = if horizontal {
+			Size::new(fitted, cell.height)
+		} else {
+			Size::new(cell.width, fitted)
+		};
+		(sizing, lines, cell, icon_size, base_label_height)
+	} else {
+		let (sizing, lines, cell_size, icon_size, label_height) = match config.grid_sizing() {
+			GridSizing::FixedLines { lines } => {
+				let lines_f = lines as f64;
+				let from_main = if lines_f <= 1.0 {
+					main_axis
+				} else {
+					((main_axis - (lines_f - 1.0) * gap) / lines_f).max(16.0)
+				};
+				let cell_size = if horizontal {
+					let cols = ((cross_axis + gap) / (from_main + gap)).ceil().max(1.0);
+					((cross_axis - (cols - 1.0) * gap) / cols).min(from_main).max(16.0)
+				} else {
+					from_main.min(cross_axis).max(16.0)
+				};
+				let (icon_size, label_height) = if !config.show_labels {
+					(cell_size, base_label_height)
+				} else if cell_size >= 16.0 + base_label_height {
+					((cell_size - base_label_height).clamp(16.0, 256.0), base_label_height)
+				} else {
+					let icon = (cell_size * 0.55).max(16.0).min(cell_size);
+					(icon, (cell_size - icon).max(0.0))
+				};
+				(
+					GridSizing::FixedLines { lines },
+					lines,
+					cell_size,
+					icon_size,
+					label_height,
+				)
+			}
+			GridSizing::FixedIcon { icon_size } => {
+				let icon = icon_size as f64;
+				let cell_size = if config.show_labels {
+					icon + base_label_height
+				} else {
+					icon
+				};
+				let lines = (((main_axis + gap) / (cell_size + gap)).floor() as i64).clamp(1, 255)
+					as u8;
+				(
+					GridSizing::FixedIcon { icon_size },
+					lines,
+					cell_size,
+					icon,
+					base_label_height,
+				)
+			}
+		};
+		(
+			sizing,
+			lines,
+			Size::new(cell_size, cell_size),
+			icon_size,
+			label_height,
+		)
+	};
+
+	let labels = LabelSpec {
+		show: config.show_labels,
+		beside,
+		show_filename: config.label_text == LabelText::Filename,
+		height: label_height,
+	};
+
 	let scroll_cell = if horizontal { cell.width } else { cell.height };
 	let scroll_count =
-		(((scroll_main + gap) / (scroll_cell + gap)).floor() as i64).clamp(1, 255) as u32;
-	let fitted = (scroll_main + gap) / scroll_count as f64 - gap;
-	let cell = if horizontal {
-		Size::new(fitted.max(1.0), cell.height)
-	} else {
-		Size::new(cell.width, fitted.max(1.0))
-	};
+		(((cross_axis + gap) / (scroll_cell + gap)).floor() as i64).clamp(1, 255) as u32;
 	let visible = if horizontal {
 		GridExtent {
 			columns: scroll_count,
@@ -826,10 +856,11 @@ mod tests {
 		config.set(ConfigKey::Lines, ConfigValue::Int(2)).unwrap();
 		let request = request(400.0, 300.0);
 		let spec = grid_spec(&config, &request);
+		assert_eq!(spec.cell.width, spec.cell.height);
 		let spanned = spec.visible.columns as f64 * spec.cell.width
 			+ (spec.visible.columns.saturating_sub(1)) as f64 * spec.gap;
 		assert!(
-			(spanned - request.viewport.width).abs() < 0.01,
+			spanned <= request.viewport.width + 0.01,
 			"{:?} columns span {spanned}, viewport is {}",
 			spec.visible,
 			request.viewport.width
@@ -843,15 +874,91 @@ mod tests {
 		config.set(ConfigKey::Lines, ConfigValue::Int(3)).unwrap();
 		let request = request(400.0, 300.0);
 		let spec = grid_spec(&config, &request);
+		assert_eq!(spec.cell.width, spec.cell.height);
 		let spanned = spec.visible.rows as f64 * spec.cell.height
 			+ (spec.visible.rows.saturating_sub(1)) as f64 * spec.gap;
 		assert!(
-			(spanned - request.viewport.height).abs() < 0.01,
+			spanned <= request.viewport.height + 0.01,
 			"{:?} rows span {spanned}, viewport is {}",
 			spec.visible,
 			request.viewport.height
 		);
 		assert_eq!(spec.visible.columns, 3);
+	}
+
+	#[test]
+	fn slots_without_beside_labels_are_square_and_edge_to_edge_without_labels() {
+		for horizontal in [false, true] {
+			let mut config = Config::default();
+			config
+				.set(
+					ConfigKey::ScrollDirection,
+					ConfigValue::Str(if horizontal { "HORIZONTAL" } else { "VERTICAL" }.into()),
+				)
+				.unwrap();
+			config.set(ConfigKey::ShowLabels, ConfigValue::Bool(false)).unwrap();
+			config.set(ConfigKey::Lines, ConfigValue::Int(2)).unwrap();
+			let spec = grid_spec(&config, &request(500.0, 270.0));
+			assert_eq!(spec.cell.width, spec.cell.height);
+			assert_eq!(spec.gap, 0.0);
+			assert_eq!(spec.icon_size, spec.cell.width);
+		}
+	}
+
+	#[test]
+	fn all_line_modes_fit_within_the_viewport_without_half_off_screen_slots() {
+		let mut req = request(500.0, 270.0);
+		req.viewport.horizontal_scrollbar = 0.0;
+		req.viewport.vertical_scrollbar = 0.0;
+		req.metrics.label_height = 30.0;
+		for horizontal in [false, true] {
+			for show_labels in [false, true] {
+				for lines in 1..=6 {
+					let mut config = Config::default();
+					config
+						.set(
+							ConfigKey::ScrollDirection,
+							ConfigValue::Str(
+								if horizontal { "HORIZONTAL" } else { "VERTICAL" }.into(),
+							),
+						)
+						.unwrap();
+					config
+						.set(ConfigKey::ShowLabels, ConfigValue::Bool(show_labels))
+						.unwrap();
+					config.set(ConfigKey::Lines, ConfigValue::Int(lines)).unwrap();
+					let spec = grid_spec(&config, &req);
+					assert_eq!(spec.cell.width, spec.cell.height);
+					let used_w = spec.visible.columns as f64 * spec.cell.width
+						+ spec.visible.columns.saturating_sub(1) as f64 * spec.gap;
+					let used_h = spec.visible.rows as f64 * spec.cell.height
+						+ spec.visible.rows.saturating_sub(1) as f64 * spec.gap;
+					assert!(
+						used_w <= req.viewport.width + 0.01,
+						"lines={lines} h={horizontal} labels={show_labels} used_w={used_w} > {}",
+						req.viewport.width
+					);
+					assert!(
+						used_h <= req.viewport.height + 0.01,
+						"lines={lines} h={horizontal} labels={show_labels} used_h={used_h} > {}",
+						req.viewport.height
+					);
+					if horizontal {
+						assert!(
+							(used_w - req.viewport.width).abs() < 0.01,
+							"lines={lines} labels={show_labels} used_w={used_w} != {}",
+							req.viewport.width
+						);
+					} else {
+						assert!(
+							(used_w - req.viewport.width).abs() < 0.01 || lines == 1,
+							"lines={lines} labels={show_labels} used_w={used_w} != {}",
+							req.viewport.width
+						);
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
