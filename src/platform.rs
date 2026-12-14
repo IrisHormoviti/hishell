@@ -204,15 +204,20 @@ impl AppCatalog for FreeDesktopApps {
 
 	fn default_app(&self, path: &Path) -> Option<AppEntry> {
 		let mime = resolved_mime(path);
-		if let Some(id) = default_application(&mime)
-			&& let Some(entry) = application_entry(&id)
-		{
-			return Some(entry);
+		// A default can name an entry that is no longer installed (a core that
+		// was renamed or removed). Keep looking through the lists instead of
+		// stopping at the first name: the generated core list in the data
+		// directories is the next fallback.
+		for id in default_applications(&mime) {
+			if let Some(entry) = application_entry(&id) {
+				return Some(entry);
+			}
 		}
-		// No registered default, or it names an entry that is gone: a handler
-		// that declares the type is still a handler, so OPEN uses it instead
-		// of reporting that nothing can open the file.
-		self.apps_for(path).into_iter().next()
+		// No registered default resolves: a handler that declares the type is
+		// still a handler, so OPEN uses it instead of reporting that nothing
+		// can open the file. NoDisplay only hides an entry from the menus; it
+		// does not stop it from being the association.
+		self.handlers_for(&mime).into_iter().next()
 	}
 
 	fn set_default(&self, mime: &str, app: &AppId) -> Result<(), PlatformError> {
@@ -227,12 +232,36 @@ impl AppCatalog for FreeDesktopApps {
 	}
 }
 
+impl FreeDesktopApps {
+	/// Every application that declares `mime`, including NoDisplay entries.
+	/// A NoDisplay core is hidden from the menus but still handles its ROMs.
+	fn handlers_for(&self, mime: &str) -> Vec<AppEntry> {
+		let mut handlers = Vec::new();
+		for (id, entry_path, fs_kind) in application_entries() {
+			let Some(entry) = Entry::read(&entry_path, fs_kind) else {
+				continue;
+			};
+			if entry.hidden || entry.entry_type != Some(EntryType::Application) {
+				continue;
+			}
+			if !mime_matches(&entry, mime) {
+				continue;
+			}
+			handlers.push(app_entry(&id, &entry));
+		}
+		handlers
+	}
+}
+
 fn application_entry(id: &str) -> Option<AppEntry> {
 	let (entry_path, fs_kind) = application_entries()
 		.into_iter()
 		.find(|(candidate, ..)| candidate == id)
 		.map(|(_, path, fs_kind)| (path, fs_kind))?;
 	let entry = Entry::read(&entry_path, fs_kind)?;
+	if entry.hidden {
+		return None;
+	}
 	Some(app_entry(id, &entry))
 }
 
@@ -344,7 +373,7 @@ fn is_application_entry(path: &Path) -> bool {
 		})
 }
 
-fn default_application(mime: &str) -> Option<String> {
+fn default_applications(mime: &str) -> Vec<String> {
 	// `mimeapps.list` lives in the config directories, but the desktop spec
 	// also allows it beside the applications it names. A frontend can ship
 	// its defaults in a data directory's `applications/`, which is on
@@ -355,21 +384,27 @@ fn default_application(mime: &str) -> Option<String> {
 	let data_lists = data_home_dirs()
 		.into_iter()
 		.map(|dir| dir.join("applications/mimeapps.list"));
+	let mut ids = Vec::new();
 	for path in config_lists.chain(data_lists) {
 		let Ok(text) = std::fs::read_to_string(path) else {
 			continue;
 		};
 		let (sections, _) = crate::config_parser::ConfigParser::parse_str(&text, "<mimeapps>");
 		for section in ["Default Applications", "Added Associations"] {
-			if let Some(value) = sections.get(section).and_then(|values| values.get(mime))
-				&& let crate::config_parser::ConfigValue::String(value) = value
-			{
-				let first = value.split(';').find(|item| !item.is_empty())?;
-				return Some(first.to_string());
+			let Some(value) = sections.get(section).and_then(|values| values.get(mime)) else {
+				continue;
+			};
+			let crate::config_parser::ConfigValue::String(value) = value else {
+				continue;
+			};
+			for id in value.split(';').filter(|id| !id.is_empty()) {
+				if !ids.iter().any(|known| known == id) {
+					ids.push(id.to_string());
+				}
 			}
 		}
 	}
-	None
+	ids
 }
 
 fn data_home_dirs() -> Vec<PathBuf> {
