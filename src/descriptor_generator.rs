@@ -69,7 +69,7 @@ const RESULT_TTL: Duration = Duration::from_secs(120);
 /// Bump when a generator's output changes in a way the source fingerprint
 /// cannot see (a new descriptor group, a different icon). Old stamps have no
 /// version and are regenerated once.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 9;
 
 /// Sentinel `Exec` for the built-in music generator. No external command is
 /// spawned; the worker reads the track descriptor through [`crate::music`].
@@ -93,6 +93,10 @@ pub struct Generated {
 	/// The generated entry's `[Topscreen] IconArt=`, when it names one. This
 	/// is the bare label art, separate from the file view's card drawing.
 	pub icon_art: Option<PathBuf>,
+	/// The generated entry's `[Topscreen] Hero=`, when it names one.
+	pub hero: Option<PathBuf>,
+	/// The generated entry's `[Topscreen] Sound=`, when it names one.
+	pub sound: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -549,6 +553,8 @@ fn generate(job: &Job) -> Result<Generated, String> {
 		comment: entry.comment.filter(|comment| !comment.trim().is_empty()),
 		icon,
 		icon_art: topscreen_icon_art(&out),
+		hero: topscreen_hero(&out),
+		sound: topscreen_sound(&out),
 	})
 }
 
@@ -629,8 +635,20 @@ pub fn cached_descriptor(src: &Path) -> bool {
 }
 
 pub(crate) fn topscreen_icon_art(entry: &Path) -> Option<PathBuf> {
+	topscreen_asset(entry, "IconArt")
+}
+
+pub(crate) fn topscreen_hero(entry: &Path) -> Option<PathBuf> {
+	topscreen_asset(entry, "Hero")
+}
+
+pub(crate) fn topscreen_sound(entry: &Path) -> Option<PathBuf> {
+	topscreen_asset(entry, "Sound")
+}
+
+fn topscreen_asset(entry: &Path, key: &str) -> Option<PathBuf> {
 	let (sections, _) = crate::config_parser::ConfigParser::parse_file(entry);
-	let value = match sections.get("Topscreen")?.get("IconArt")? {
+	let value = match sections.get("Topscreen")?.get(key)? {
 		crate::config_parser::ConfigValue::String(value) => value.trim(),
 		_ => return None,
 	};

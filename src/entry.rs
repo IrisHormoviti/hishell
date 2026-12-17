@@ -153,7 +153,12 @@ impl Entry {
 		if entry_type == Some(EntryType::Directory) && fs_kind == FsKind::File {
 			diagnostics.push(diagnostic(path, "Type=Directory describes a file"));
 		}
-		if entry_type == Some(EntryType::File) && fs_kind == FsKind::Directory {
+		let bundle_file = entry_type == Some(EntryType::File)
+			&& target.as_ref().is_some_and(|target| {
+				path.parent()
+					.is_some_and(|folder| target.starts_with(folder))
+			});
+		if entry_type == Some(EntryType::File) && fs_kind == FsKind::Directory && !bundle_file {
 			diagnostics.push(diagnostic(path, "Type=File describes a directory"));
 		}
 		let progress = sections

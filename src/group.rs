@@ -310,6 +310,8 @@ mod tests {
 			mime: Some(String::from("image/png")),
 			icon: IconRef::Theme(String::from("image-x-generic")),
 			model_icon: None,
+			hero: None,
+			sound: None,
 			uid: None,
 			is_symlink: false,
 			is_dotfile: false,

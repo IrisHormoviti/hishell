@@ -14,12 +14,15 @@
 //! `pw-cat` stream open with the sound files already decoded, writes silence
 //! into it between events and splices each event in as it is played.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The event a key plays while it is held down.
 pub const KEY_PRESS: &str = "button-pressed";
@@ -90,6 +93,9 @@ const CHUNK_FRAMES: usize = 480;
 const CHUNK_BYTES: usize = CHUNK_FRAMES * BYTES_PER_FRAME;
 /// Asked of PipeWire, whose default is 100 ms — longer than the tick itself.
 const LATENCY: &str = "20ms";
+/// How long a looping track takes to blend in or out.
+const TRACK_FADE: f32 = 0.35;
+const TRACK_STEP: f32 = (CHUNK_FRAMES as f32 / RATE as f32) / TRACK_FADE;
 
 /// Play a sound event without waiting for it.
 pub fn play(event: &str) {
@@ -99,6 +105,52 @@ pub fn play(event: &str) {
 	// to it, so the event is late once rather than lost.
 	player.dispatch(Message::Open);
 	player.dispatch(Message::Play(event.to_string()));
+}
+
+static TRACK_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Play a file as a focus track, fading in. `looped` repeats it until stopped;
+/// otherwise it ends at its natural end. Decoding runs off the UI thread and
+/// an older track under the same id fades out when replaced.
+pub fn play_track(id: &str, path: &Path, looped: bool) {
+	if id.is_empty() {
+		return;
+	}
+	let token = TRACK_TOKEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+	let player = player();
+	let _ = player.sender.send(Message::Open);
+	let _ = player.sender.send(Message::RequestTrack {
+		id: id.to_string(),
+		token,
+	});
+	let sender = player.sender.clone();
+	let id = id.to_string();
+	let path = path.to_path_buf();
+	let _ = std::thread::Builder::new()
+		.name("hishell-sound-decode".into())
+		.spawn(move || {
+			if let Some(frames) = decode_track(&path) {
+				let frames = if looped {
+					without_edge_silence(frames)
+				} else {
+					frames
+				};
+				let _ = sender.send(Message::TrackDecoded {
+					id,
+					token,
+					looped,
+					frames,
+				});
+			}
+		});
+}
+
+/// Fade out and stop the looping track under `id`.
+pub fn stop_looping(id: &str) {
+	if id.is_empty() {
+		return;
+	}
+	let _ = player().sender.send(Message::StopTrack { id: id.to_string() });
 }
 
 /// The same, behind the [`crate::SoundPlayer`] trait, so a frontend can hand
@@ -143,6 +195,14 @@ enum Message {
 	Close,
 	Flush,
 	Play(String),
+	RequestTrack { id: String, token: u64 },
+	StopTrack { id: String },
+	TrackDecoded {
+		id: String,
+		token: u64,
+		looped: bool,
+		frames: Arc<Vec<u8>>,
+	},
 }
 
 /// The channel to the player thread, and the most recent event handed to it.
@@ -195,10 +255,14 @@ fn player() -> &'static Player {
 	})
 }
 
-/// One event waiting its turn: its PCM frames and how many bytes are played.
+/// One voice waiting its turn: its PCM frames and how many bytes are played.
 struct Clip {
-	frames: Vec<u8>,
+	frames: Arc<Vec<u8>>,
 	offset: usize,
+	looped: bool,
+	track: Option<(String, u64)>,
+	gain: f32,
+	target: f32,
 }
 
 /// How many events may sound at once. A press, its release and the action
@@ -214,6 +278,7 @@ fn run(receiver: Receiver<Message>) {
 	let mut stream: Option<Stream> = None;
 	let mut active: Vec<Clip> = Vec::new();
 	let mut chunk = vec![0u8; CHUNK_BYTES];
+	let mut tracks: HashMap<String, u64> = HashMap::new();
 
 	loop {
 		// Take everything that has arrived. With no stream to pace the loop,
@@ -241,18 +306,58 @@ fn run(receiver: Receiver<Message>) {
 				Message::Close => {
 					stream = None;
 					active.clear();
+					tracks.clear();
 				}
 				Message::Flush => {
 					active.clear();
+					tracks.clear();
 					// The stream already holds silence up to its latency; the
 					// voices are what would otherwise resume.
 				}
 				Message::Play(event) => {
 					if let Some(frames) = load(&event) {
-						if active.len() >= VOICES {
-							active.remove(0);
+						push_clip(
+							&mut active,
+							Clip {
+								frames: Arc::new(frames),
+								offset: 0,
+								looped: false,
+								track: None,
+								gain: 1.0,
+								target: 1.0,
+							},
+						);
+					}
+				}
+				Message::RequestTrack { id, token } => {
+					tracks.insert(id.clone(), token);
+					for clip in &mut active {
+						if clip.track.as_ref().is_some_and(|(track, _)| track == &id) {
+							clip.target = 0.0;
 						}
-						active.push(Clip { frames, offset: 0 });
+					}
+				}
+				Message::StopTrack { id } => {
+					tracks.remove(&id);
+					for clip in &mut active {
+						if clip.track.as_ref().is_some_and(|(track, _)| track == &id) {
+							clip.target = 0.0;
+						}
+					}
+				}
+				Message::TrackDecoded { id, token, looped, frames } => {
+					if tracks.get(&id) == Some(&token) {
+						push_clip(
+							&mut active,
+							Clip {
+								frames,
+								offset: 0,
+								looped,
+								track: Some((id, token)),
+								gain: 0.0,
+								target: 1.0,
+							},
+						);
 					}
 				}
 			}
@@ -264,20 +369,45 @@ fn run(receiver: Receiver<Message>) {
 
 		// Sum every voice into one chunk; what is left is silence.
 		chunk.fill(0);
-		let mut finished = 0;
-		for clip in active.iter_mut() {
-			let take = (clip.frames.len() - clip.offset).min(CHUNK_BYTES);
-			mix(
-				&mut chunk[..take],
-				&clip.frames[clip.offset..clip.offset + take],
-			);
-			clip.offset += take;
-			if clip.offset >= clip.frames.len() {
-				finished += 1;
+		let mut i = 0;
+		while i < active.len() {
+			let mut remove = false;
+			{
+				let clip = &mut active[i];
+				if clip.gain < clip.target {
+					clip.gain = (clip.gain + TRACK_STEP).min(clip.target);
+				} else if clip.gain > clip.target {
+					clip.gain = (clip.gain - TRACK_STEP).max(clip.target);
+				}
+				if (clip.target <= 0.0 && clip.gain <= 0.0) || clip.frames.is_empty() {
+					remove = true;
+				} else {
+					let mut written = 0;
+					while written < CHUNK_BYTES {
+						if clip.offset >= clip.frames.len() {
+							if clip.looped {
+								clip.offset = 0;
+							} else {
+								remove = true;
+								break;
+							}
+						}
+						let take = (clip.frames.len() - clip.offset).min(CHUNK_BYTES - written);
+						mix_gain(
+							&mut chunk[written..written + take],
+							&clip.frames[clip.offset..clip.offset + take],
+							clip.gain,
+						);
+						clip.offset += take;
+						written += take;
+					}
+				}
 			}
-		}
-		if finished > 0 {
-			active.retain(|clip| clip.offset < clip.frames.len());
+			if remove {
+				active.remove(i);
+			} else {
+				i += 1;
+			}
 		}
 
 		// This blocks while PipeWire's buffer is full, which is what paces the
@@ -285,6 +415,35 @@ fn run(receiver: Receiver<Message>) {
 		if active_stream.stdin.write_all(&chunk).is_err() {
 			stream = None;
 		}
+	}
+}
+
+fn push_clip(active: &mut Vec<Clip>, clip: Clip) {
+	if active.len() >= VOICES {
+		if let Some(index) = active.iter().position(|clip| clip.track.is_none()) {
+			active.remove(index);
+		} else {
+			active.remove(0);
+		}
+	}
+	active.push(clip);
+}
+
+/// Add stereo 16-bit frames into `into` at a gain, saturating instead of
+/// wrapping.
+fn mix_gain(into: &mut [u8], frames: &[u8], gain: f32) {
+	if gain <= 0.0001 {
+		return;
+	}
+	if gain >= 0.9999 {
+		mix(into, frames);
+		return;
+	}
+	for (target, source) in into.chunks_exact_mut(2).zip(frames.chunks_exact(2)) {
+		let a = i16::from_le_bytes([target[0], target[1]]) as i32;
+		let b = (i16::from_le_bytes([source[0], source[1]]) as f32 * gain) as i32;
+		let sum = (a + b).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+		target.copy_from_slice(&sum.to_le_bytes());
 	}
 }
 
@@ -361,6 +520,76 @@ impl Drop for Stream {
 		let _ = self.child.kill();
 		let _ = self.child.wait();
 	}
+}
+
+/// Decode a file to the playback stream's PCM format with ffmpeg, caching
+/// the small tracks that focus hovers repeat.
+fn decode_track(path: &Path) -> Option<Arc<Vec<u8>>> {
+	static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64, Arc<Vec<u8>>)>>> = OnceLock::new();
+	let metadata = std::fs::metadata(path).ok()?;
+	let size = metadata.len();
+	let mtime = metadata
+		.modified()
+		.ok()
+		.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+		.map(|duration| duration.as_secs())
+		.unwrap_or(0);
+	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+	if let Ok(entries) = cache.lock() {
+		if let Some((cached_size, cached_mtime, frames)) = entries.get(path)
+			&& *cached_size == size
+			&& *cached_mtime == mtime
+		{
+			return Some(frames.clone());
+		}
+	}
+	let output = Command::new("ffmpeg")
+		.args(["-v", "error", "-i"])
+		.arg(path)
+		.args(["-f", "s16le", "-ac", "2", "-ar", "48000", "-"])
+		.stdin(Stdio::null())
+		.stderr(Stdio::null())
+		.output()
+		.ok()?;
+	if !output.status.success() {
+		return None;
+	}
+	let mut bytes = output.stdout;
+	bytes.truncate(bytes.len() - bytes.len() % (CHANNELS as usize * 2));
+	if bytes.is_empty() {
+		return None;
+	}
+	let frames = Arc::new(bytes);
+	if let Ok(mut entries) = cache.lock() {
+		if entries.len() >= 8 {
+			entries.clear();
+		}
+		entries.insert(path.to_path_buf(), (size, mtime, frames.clone()));
+	}
+	Some(frames)
+}
+
+/// Drop leading and trailing near-silence so a looped track repeats without an
+/// audible pause at the seam. ATRAC3+ decoders emit empty priming frames at the
+/// start of a clip; looping the decoded buffer as-is makes that silence a gap.
+fn without_edge_silence(frames: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+	const THRESHOLD: i32 = 64;
+	const FRAME_BYTES: usize = CHANNELS as usize * 2;
+	let total = frames.len() / FRAME_BYTES;
+	let audible = |index: usize| -> bool {
+		let at = index * FRAME_BYTES;
+		let left = i16::from_le_bytes([frames[at], frames[at + 1]]) as i32;
+		let right = i16::from_le_bytes([frames[at + 2], frames[at + 3]]) as i32;
+		left.abs() > THRESHOLD || right.abs() > THRESHOLD
+	};
+	let Some(start) = (0..total).find(|&index| audible(index)) else {
+		return frames;
+	};
+	let end = (start..total).rev().find(|&index| audible(index)).unwrap() + 1;
+	if start == 0 && end == total {
+		return frames;
+	}
+	Arc::new(frames[start * FRAME_BYTES..end * FRAME_BYTES].to_vec())
 }
 
 /// The PCM frames of a sound event, if the theme has a usable copy of it.
@@ -493,7 +722,8 @@ fn pcm(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-	use super::pcm;
+	use super::{pcm, without_edge_silence};
+	use std::sync::Arc;
 
 	fn wav(format: &[u8], data: &[u8]) -> Vec<u8> {
 		let mut out = Vec::new();
@@ -518,6 +748,27 @@ mod tests {
 		out.extend_from_slice(&(channels * bits / 8).to_le_bytes());
 		out.extend_from_slice(&bits.to_le_bytes());
 		out
+	}
+
+	#[test]
+	fn a_looped_track_loses_its_edge_silence() {
+		let frame = |left: i16, right: i16| {
+			let mut out = Vec::new();
+			out.extend_from_slice(&left.to_le_bytes());
+			out.extend_from_slice(&right.to_le_bytes());
+			out
+		};
+		let mut bytes = frame(0, 0);
+		bytes.extend_from_slice(&frame(0, 0));
+		bytes.extend_from_slice(&frame(1000, -1000));
+		bytes.extend_from_slice(&frame(-500, 300));
+		bytes.extend_from_slice(&frame(0, 0));
+		let trimmed = without_edge_silence(Arc::new(bytes));
+		assert_eq!(trimmed.len(), 8);
+		assert_eq!(
+			i16::from_le_bytes([trimmed[0], trimmed[1]]),
+			1000
+		);
 	}
 
 	#[test]

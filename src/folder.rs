@@ -127,10 +127,17 @@ impl Folder {
 					FsKind::Directory => {
 						let candidate = raw.path.join(".directory");
 						if let Some(entry) = Entry::read(&candidate, FsKind::Directory) {
-							diagnostics.extend(entry.diagnostics.iter().cloned());
-							if entry.entry_type == Some(EntryType::File) {
+							let bundle_file = entry.entry_type == Some(EntryType::File)
+								&& entry
+									.target
+									.as_ref()
+									.is_some_and(|target| target.starts_with(&raw.path));
+							if entry.entry_type == Some(EntryType::File) && !bundle_file {
 								consumed.insert(raw.path.clone());
 								continue;
+							}
+							if !bundle_file {
+								diagnostics.extend(entry.diagnostics.iter().cloned());
 							}
 							entries.insert(raw.path.clone(), entry);
 						}
@@ -198,33 +205,56 @@ impl Folder {
 			}
 
 			let name = raw.name;
+			let bundle_target = (raw.fs_kind == FsKind::Directory)
+				.then(|| {
+					entry.and_then(|entry| {
+						(entry.entry_type == Some(EntryType::File))
+							.then(|| entry.target.clone())
+							.flatten()
+					})
+				})
+				.flatten()
+				.filter(|target| target.starts_with(&raw.path));
+			let fs_kind = if bundle_target.is_some() {
+				FsKind::File
+			} else {
+				raw.fs_kind
+			};
+			let content_path = bundle_target.as_deref().unwrap_or(&raw.path);
+			let content_metadata = if bundle_target.is_some() {
+				std::fs::metadata(content_path).ok()
+			} else {
+				raw.metadata.clone()
+			};
 			let descriptor = entry
 				.is_none()
 				.then(|| crate::descriptor::lookup(&raw.path))
 				.flatten();
-			let mime = match raw.fs_kind {
+			let mime = match fs_kind {
 				FsKind::File => entry
 					.and_then(|entry| entry.mime.clone())
 					.or_else(|| descriptor.as_ref().and_then(|entry| entry.mime.clone()))
-					.or_else(|| crate::icon::mime_for_path(&raw.path)),
+					.or_else(|| crate::icon::mime_for_path(content_path)),
 				FsKind::Directory => None,
 			};
 			let appimage = (cfg!(not(target_os = "android"))
-				&& raw.fs_kind == FsKind::File
+				&& fs_kind == FsKind::File
+				&& bundle_target.is_none()
 				&& entry.is_none()
 				&& crate::appimage::is_appimage(&raw.path))
 			.then(|| crate::appimage::entry(&raw.path))
 			.flatten();
-			let generated_entry = (options.read_entries && raw.fs_kind == FsKind::File)
-				.then(|| {
-					crate::descriptor_generator::request_with_mime(
-						&raw.path,
-						root,
-						mime.as_deref().unwrap_or_default(),
-					)
-				})
-				.flatten();
-			let generated = (raw.fs_kind == FsKind::File)
+			let generated_entry =
+				(options.read_entries && fs_kind == FsKind::File && bundle_target.is_none())
+					.then(|| {
+						crate::descriptor_generator::request_with_mime(
+							&raw.path,
+							root,
+							mime.as_deref().unwrap_or_default(),
+						)
+					})
+					.flatten();
+			let generated = (fs_kind == FsKind::File && bundle_target.is_none())
 				.then(|| crate::descriptor_generator::result_for(&raw.path.to_string_lossy()))
 				.flatten();
 			// The default icon is `./.icon` for every entry, so a folder uses
@@ -254,7 +284,7 @@ impl Folder {
 						.map(crate::descriptor_generator::icon_ref)
 				})
 				.or_else(|| {
-					(raw.fs_kind == FsKind::File)
+					(fs_kind == FsKind::File)
 						.then(|| {
 							crate::descriptor_generator::placeholder_icon_mime(
 								mime.as_deref().unwrap_or_default(),
@@ -263,7 +293,7 @@ impl Folder {
 						.flatten()
 						.map(IconRef::Theme)
 				})
-				.unwrap_or_else(|| match raw.fs_kind {
+				.unwrap_or_else(|| match fs_kind {
 					FsKind::Directory => IconRef::Theme(String::from("folder")),
 					FsKind::File => crate::icon::for_mime(mime.as_deref().unwrap_or_default()),
 				});
@@ -283,6 +313,32 @@ impl Folder {
 					generated_entry
 						.as_deref()
 						.and_then(crate::descriptor_generator::topscreen_icon_art)
+				});
+			let hero = generated
+				.as_ref()
+				.and_then(|entry| entry.hero.clone())
+				.or_else(|| {
+					descriptor.as_ref().and_then(|descriptor| {
+						crate::descriptor_generator::topscreen_hero(&descriptor.source)
+					})
+				})
+				.or_else(|| {
+					generated_entry
+						.as_deref()
+						.and_then(crate::descriptor_generator::topscreen_hero)
+				});
+			let sound = generated
+				.as_ref()
+				.and_then(|entry| entry.sound.clone())
+				.or_else(|| {
+					descriptor.as_ref().and_then(|descriptor| {
+						crate::descriptor_generator::topscreen_sound(&descriptor.source)
+					})
+				})
+				.or_else(|| {
+					generated_entry
+						.as_deref()
+						.and_then(crate::descriptor_generator::topscreen_sound)
 				});
 
 			items.push(Item {
@@ -306,24 +362,37 @@ impl Folder {
 				destroyable: entry.is_none_or(|entry| entry.is_destroyable()),
 				target: entry.and_then(|entry| entry.target.clone()),
 				url: entry.and_then(|entry| entry.url.clone()),
-				fs_kind: raw.fs_kind,
+				fs_kind,
 				kind: entry
-					.map(|entry| entry.item_kind(raw.fs_kind))
-					.unwrap_or_else(|| ItemKind::from_fs(raw.fs_kind)),
+					.map(|entry| entry.item_kind(fs_kind))
+					.unwrap_or_else(|| ItemKind::from_fs(fs_kind)),
 				mime,
 				icon,
 				model_icon,
+				hero,
+				sound,
 				uid: entry.and_then(|entry| entry.uid.clone()),
 				is_symlink: raw.is_symlink,
 				is_dotfile: name.starts_with('.'),
-				size: raw
-					.metadata
+				size: content_metadata
 					.as_ref()
 					.map(|metadata| metadata.len())
 					.unwrap_or(0),
-				modified: time(raw.metadata.as_ref().and_then(|meta| meta.modified().ok())),
-				created: time(raw.metadata.as_ref().and_then(|meta| meta.created().ok())),
-				accessed: time(raw.metadata.as_ref().and_then(|meta| meta.accessed().ok())),
+				modified: time(
+					content_metadata
+						.as_ref()
+						.and_then(|meta| meta.modified().ok()),
+				),
+				created: time(
+					content_metadata
+						.as_ref()
+						.and_then(|meta| meta.created().ok()),
+				),
+				accessed: time(
+					content_metadata
+						.as_ref()
+						.and_then(|meta| meta.accessed().ok()),
+				),
 				group: 0,
 				group_label: String::new(),
 				is_stashed,
@@ -647,6 +716,32 @@ mod tests {
 			folder.items()[0].icon,
 			IconRef::Theme(String::from("folder"))
 		);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn a_one_file_bundle_folder_is_a_file_item() {
+		let root = tree("one-file-bundle");
+		let folder_path = root.join("Dungeon Seed");
+		std::fs::create_dir_all(&folder_path).unwrap();
+		let game = folder_path.join("dungeon_seed.nds");
+		std::fs::write(&game, b"rom").unwrap();
+		std::fs::write(
+			folder_path.join(".directory"),
+			"[Desktop Entry]\nType=File\nName=Dungeon Seed\nPath=./dungeon_seed.nds\n\
+			 Icon=./icon.svg\nMimeType=application/x-nintendo-ds-rom;\n",
+		)
+		.unwrap();
+		let folder = Folder::scan(&root);
+		assert_eq!(folder.len(), 1);
+		let item = &folder.items()[0];
+		assert_eq!(item.name, "Dungeon Seed");
+		assert_eq!(item.title, "Dungeon Seed");
+		assert_eq!(item.fs_kind, FsKind::File);
+		assert_eq!(item.kind, ItemKind::File);
+		assert_eq!(item.path, folder_path);
+		assert_eq!(item.target.as_deref(), Some(game.as_path()));
+		assert_eq!(item.mime.as_deref(), Some("application/x-nintendo-ds-rom;"));
 		std::fs::remove_dir_all(root).unwrap();
 	}
 

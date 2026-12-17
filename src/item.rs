@@ -104,6 +104,10 @@ pub struct Item {
 	/// Bare label art from a generated descriptor's `[Topscreen] IconArt=`.
 	/// The 3D banner uses this instead of the file view's card drawing.
 	pub model_icon: Option<PathBuf>,
+	/// Hero artwork from a generated descriptor's `[Topscreen] Hero=`.
+	pub hero: Option<PathBuf>,
+	/// Focus sound from a generated descriptor's `[Topscreen] Sound=`.
+	pub sound: Option<PathBuf>,
 	/// `UID`: this app's folder name in the save manager.
 	pub uid: Option<String>,
 	pub is_symlink: bool,

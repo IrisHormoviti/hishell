@@ -1110,10 +1110,11 @@ impl Engine {
 		if item.fs_kind == crate::item::FsKind::Directory {
 			return true;
 		}
+		let content = item.target.as_deref().unwrap_or(&item.path);
 		self.platform
 			.apps
 			.as_ref()
-			.is_some_and(|apps| apps.default_app(&item.path).is_some())
+			.is_some_and(|apps| apps.default_app(content).is_some())
 	}
 
 	fn open_item(&mut self, item: &Item) -> Result<Outcome, Error> {
@@ -1169,12 +1170,17 @@ impl Engine {
 			};
 			return self.dispatch(Command::Navigate(request));
 		}
+		let content = item
+			.target
+			.as_ref()
+			.filter(|target| target.is_file())
+			.unwrap_or(&item.path);
 		let apps = self.platform.apps.clone();
 		if let Some(apps) = apps
-			&& let Some(app) = apps.default_app(&item.path)
+			&& let Some(app) = apps.default_app(content)
 		{
 			return self.dispatch(Command::Launch(LaunchRequest::App {
-				path: item.path.clone(),
+				path: content.clone(),
 				app: crate::execution::AppId(app.path.to_string_lossy().into_owned()),
 			}));
 		}
