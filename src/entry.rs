@@ -188,7 +188,13 @@ impl Entry {
 			entry_type,
 			target,
 			url,
-			mime: string("MimeType").filter(|value| !value.is_empty()),
+			mime: string("MimeType").and_then(|value| {
+				value
+					.split(';')
+					.map(str::trim)
+					.find(|mime| !mime.is_empty())
+					.map(str::to_string)
+			}),
 			name: string("Name").filter(|name| !name.is_empty()),
 			open_label: string("OpenLabel").filter(|label| !label.trim().is_empty()),
 			comment: string("Comment").filter(|comment| !comment.is_empty()),

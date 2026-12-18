@@ -464,7 +464,7 @@ impl Folder {
 			let cleared = progress.is_none();
 			item.progress = progress;
 			refresh.changed.push(item.id);
-			if cleared && !item.path.exists() {
+			if cleared && (!item.path.exists() || item.fs_kind == FsKind::Directory) {
 				refresh.structural = true;
 			}
 		}
@@ -741,7 +741,7 @@ mod tests {
 		assert_eq!(item.kind, ItemKind::File);
 		assert_eq!(item.path, folder_path);
 		assert_eq!(item.target.as_deref(), Some(game.as_path()));
-		assert_eq!(item.mime.as_deref(), Some("application/x-nintendo-ds-rom;"));
+		assert_eq!(item.mime.as_deref(), Some("application/x-nintendo-ds-rom"));
 		std::fs::remove_dir_all(root).unwrap();
 	}
 
@@ -895,6 +895,33 @@ mod tests {
 		assert_eq!(refresh.changed, vec![id]);
 		assert!(!refresh.structural);
 		assert!(!folder.item(id).unwrap().is_busy());
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn clearing_folder_progress_needs_a_rescan() {
+		let root = tree("refresh-folder-done");
+		let folder_path = root.join("Bluesky");
+		std::fs::create_dir_all(&folder_path).unwrap();
+		std::fs::write(
+			folder_path.join(".directory"),
+			"[Desktop Entry]\nType=Directory\nName=Bluesky\n\
+			 [Progress]\nValue=10\nTarget=10\n",
+		)
+		.unwrap();
+		let mut folder = Folder::scan(&root);
+		assert_eq!(folder.items()[0].fs_kind, FsKind::Directory);
+		assert!(folder.items()[0].is_busy());
+		std::fs::write(
+			folder_path.join(".directory"),
+			"[Desktop Entry]\nType=Application\nName=Bluesky\nExec=./clam-bluesky\n",
+		)
+		.unwrap();
+
+		let refresh = folder.refresh_progress();
+		assert!(refresh.structural);
+		let folder = Folder::scan(&root);
+		assert_eq!(folder.items()[0].kind, ItemKind::Application);
 		std::fs::remove_dir_all(root).unwrap();
 	}
 
