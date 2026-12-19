@@ -10,6 +10,7 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::ops::{JobOutcome, Op, OpKind, ProgressSink};
+use crate::platform::SidecarPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct JobId(pub u64);
@@ -112,6 +113,7 @@ struct Job {
 	id: JobId,
 	op: Op,
 	cancel: CancelToken,
+	sidecars: Option<Arc<dyn SidecarPolicy>>,
 }
 
 /// Writes the destination's `[Progress]` metadata and mirrors the same values
@@ -211,11 +213,12 @@ impl Jobs {
 							continue;
 						}
 						let mut progress = JobProgressSink::new(job.id, events.clone());
-						let outcome = crate::ops::run_with(
+						let outcome = crate::ops::run_with_sidecars(
 							&job.op,
 							job.cancel.cancel_flag(),
 							Some(job.cancel.pause_flag()),
 							&mut progress,
+							job.sidecars.as_deref(),
 						);
 						if outcome.cancelled {
 							let _ = events.send(JobEvent::Cancelled { id: job.id });
@@ -241,12 +244,21 @@ impl Jobs {
 	}
 
 	pub fn submit(&self, op: Op) -> JobHandle {
+		self.submit_with_sidecars(op, None)
+	}
+
+	pub fn submit_with_sidecars(
+		&self,
+		op: Op,
+		sidecars: Option<Arc<dyn SidecarPolicy>>,
+	) -> JobHandle {
 		let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
 		let cancel = CancelToken::default();
 		let job = Job {
 			id,
 			op,
 			cancel: cancel.clone(),
+			sidecars,
 		};
 		self.tokens.lock().unwrap().push((id, cancel.clone()));
 		let sender = self.job_tx.lock().unwrap();

@@ -118,6 +118,13 @@ pub trait WritePolicy: Send + Sync {
 	}
 }
 
+pub trait SidecarPolicy: Send + Sync {
+	fn is_sidecar_of(&self, sidecar: &Path, owner: &Path) -> bool {
+		let _ = (sidecar, owner);
+		false
+	}
+}
+
 #[derive(Clone, Default)]
 pub struct Platform {
 	pub launcher: Option<Arc<dyn Launcher>>,
@@ -127,6 +134,7 @@ pub struct Platform {
 	pub sound: Option<Arc<dyn SoundPlayer>>,
 	pub portal: Option<Arc<dyn Portal>>,
 	pub writes: Option<Arc<dyn WritePolicy>>,
+	pub sidecars: Option<Arc<dyn SidecarPolicy>>,
 }
 
 impl std::fmt::Debug for Platform {
@@ -140,6 +148,7 @@ impl std::fmt::Debug for Platform {
 			.field("sound", &self.sound.is_some())
 			.field("portal", &self.portal.is_some())
 			.field("writes", &self.writes.is_some())
+			.field("sidecars", &self.sidecars.is_some())
 			.finish()
 	}
 }

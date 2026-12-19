@@ -695,7 +695,9 @@ impl Engine {
 				if let Some(notice) = self.busy_conflict(&op) {
 					return Ok(outcome(vec![Effect::Notice(notice)]));
 				}
-				let job = self.jobs.submit(op);
+				let job = self
+					.jobs
+					.submit_with_sidecars(op, self.platform.sidecars.clone());
 				self.running_jobs.insert(job.id(), job.clone());
 				return Ok(Outcome {
 					changes: ChangeSet::default(),
@@ -1620,13 +1622,14 @@ impl Engine {
 		if let Location::Folder(folder) = &self.location {
 			let include_hidden = !self.config.stash_dotfiles || self.config.show_stash;
 			let roots = merged_roots(folder.path(), &self.config.merge_from);
-			let mut scanned = Folder::scan_roots(
+			let mut scanned = Folder::scan_roots_with_sidecars(
 				folder.path(),
 				ScanOptions {
 					read_entries: self.mode == Mode::Config,
 					include_hidden,
 				},
 				&roots,
+				self.platform.sidecars.as_deref(),
 			);
 			scanned.apply_config(&self.config);
 			if let Some(selection) = previous_selection {

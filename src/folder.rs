@@ -78,11 +78,20 @@ impl Folder {
 	/// path inside the root it came from, so each one's own permissions apply to
 	/// it and writes still go to the primary folder.
 	pub fn scan_roots(path: &Path, options: ScanOptions, roots: &[PathBuf]) -> Self {
+		Self::scan_roots_with_sidecars(path, options, roots, None)
+	}
+
+	pub fn scan_roots_with_sidecars(
+		path: &Path,
+		options: ScanOptions,
+		roots: &[PathBuf],
+		sidecars: Option<&dyn crate::platform::SidecarPolicy>,
+	) -> Self {
 		let mut items = Vec::new();
 		let mut diagnostics = Vec::new();
 		let mut names = HashSet::new();
 		for root in std::iter::once(path).chain(roots.iter().map(PathBuf::as_path)) {
-			let (found, notes) = Self::scan_root(root, options);
+			let (found, notes) = Self::scan_root(root, options, sidecars);
 			diagnostics.extend(notes);
 			for item in found {
 				if names.insert(item.name.clone()) {
@@ -113,6 +122,7 @@ impl Folder {
 	fn scan_root(
 		root: &Path,
 		options: ScanOptions,
+		sidecars: Option<&dyn crate::platform::SidecarPolicy>,
 	) -> (Vec<Item>, Vec<crate::config::ConfigDiagnostic>) {
 		let mut raw_entries = read_entries(root);
 
@@ -187,6 +197,76 @@ impl Folder {
 			}
 		}
 		raw_entries.extend(virtual_entries);
+
+		let mut attached_sidecars: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+		if let Some(policy) = sidecars {
+			let mut by_stem: HashMap<String, Vec<usize>> = HashMap::new();
+			for (index, raw) in raw_entries.iter().enumerate() {
+				if raw.fs_kind != FsKind::File || consumed.contains(&raw.path) {
+					continue;
+				}
+				if let Some(stem) = file_stem_key(&raw.path) {
+					by_stem.entry(stem).or_default().push(index);
+				}
+			}
+			for indices in by_stem.values() {
+				if indices.len() < 2 {
+					continue;
+				}
+				for &candidate_idx in indices {
+					let candidate = &raw_entries[candidate_idx].path;
+					for &owner_idx in indices {
+						if owner_idx == candidate_idx {
+							continue;
+						}
+						let owner = &raw_entries[owner_idx].path;
+						if consumed.contains(owner) {
+							continue;
+						}
+						if policy.is_sidecar_of(candidate, owner) {
+							consumed.insert(candidate.clone());
+							attached_sidecars
+								.entry(owner.clone())
+								.or_default()
+								.push(candidate.clone());
+						}
+					}
+				}
+			}
+			let mut target_dir_cache: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>> =
+				HashMap::new();
+			for raw in &raw_entries {
+				if !raw.is_symlink || raw.fs_kind != FsKind::File || consumed.contains(&raw.path) {
+					continue;
+				}
+				let Ok(target) = std::fs::canonicalize(&raw.path) else {
+					continue;
+				};
+				let Some(parent) = target.parent() else {
+					continue;
+				};
+				if parent == root || !target.is_file() {
+					continue;
+				}
+				let Some(stem) = file_stem_key(&target) else {
+					continue;
+				};
+				let dir_stems = target_dir_cache
+					.entry(parent.to_path_buf())
+					.or_insert_with(|| read_dir_stems(parent));
+				let Some(candidates) = dir_stems.get(&stem) else {
+					continue;
+				};
+				for candidate in candidates {
+					if candidate != &target && policy.is_sidecar_of(candidate, &target) {
+						let list = attached_sidecars.entry(raw.path.clone()).or_default();
+						if !list.contains(candidate) {
+							list.push(candidate.clone());
+						}
+					}
+				}
+			}
+		}
 
 		let mut items = Vec::new();
 		for raw in raw_entries {
@@ -400,6 +480,7 @@ impl Folder {
 					.and_then(|entry| entry.custom_group.clone())
 					.unwrap_or_default(),
 				progress: entry.and_then(|entry| entry.progress.clone()),
+				sidecars: attached_sidecars.remove(&raw.path).unwrap_or_default(),
 			});
 		}
 
@@ -579,6 +660,29 @@ fn is_desktop_entry(path: &Path) -> bool {
 		.is_some_and(|extension| {
 			extension.eq_ignore_ascii_case("desktop") || extension.eq_ignore_ascii_case("directory")
 		})
+}
+
+fn file_stem_key(path: &Path) -> Option<String> {
+	path.file_stem()
+		.and_then(|stem| stem.to_str())
+		.map(|stem| stem.to_ascii_lowercase())
+}
+
+fn read_dir_stems(dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+	let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return map;
+	};
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if !path.is_file() {
+			continue;
+		}
+		if let Some(stem) = file_stem_key(&path) {
+			map.entry(stem).or_default().push(path);
+		}
+	}
+	map
 }
 
 /// Whether nothing at all exists at `path`, including a broken symlink.
@@ -940,6 +1044,57 @@ mod tests {
 
 		let refresh = folder.refresh_progress();
 		assert!(refresh.structural);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	struct ExtSidecar(&'static str);
+
+	impl crate::platform::SidecarPolicy for ExtSidecar {
+		fn is_sidecar_of(&self, sidecar: &Path, owner: &Path) -> bool {
+			let s_ext = sidecar.extension().and_then(|e| e.to_str());
+			let o_ext = owner.extension().and_then(|e| e.to_str());
+			sidecar.file_stem() == owner.file_stem()
+				&& s_ext == Some(self.0)
+				&& o_ext != Some(self.0)
+		}
+	}
+
+	#[test]
+	fn policy_sidecar_is_hidden_and_attached() {
+		let root = tree("policy-sidecar");
+		let owner = root.join("game.bin");
+		let sidecar = root.join("game.dat");
+		std::fs::write(&owner, b"rom").unwrap();
+		std::fs::write(&sidecar, b"save").unwrap();
+		let policy = ExtSidecar("dat");
+		let folder = Folder::scan_roots_with_sidecars(&root, ScanOptions::default(), &[], Some(&policy));
+		assert_eq!(folder.len(), 1);
+		assert_eq!(folder.items()[0].name, "game.bin");
+		assert!(folder.items()[0].has_sidecar());
+		assert_eq!(folder.items()[0].sidecars, vec![sidecar]);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn symlink_inherits_target_sidecar() {
+		let root = tree("symlink-sidecar");
+		let real_dir = root.join("real");
+		let link_dir = root.join("links");
+		std::fs::create_dir_all(&real_dir).unwrap();
+		std::fs::create_dir_all(&link_dir).unwrap();
+		let owner = real_dir.join("game.bin");
+		let sidecar = real_dir.join("game.dat");
+		let link = link_dir.join("game.bin");
+		std::fs::write(&owner, b"rom").unwrap();
+		std::fs::write(&sidecar, b"save").unwrap();
+		std::os::unix::fs::symlink(&owner, &link).unwrap();
+		let policy = ExtSidecar("dat");
+		let folder =
+			Folder::scan_roots_with_sidecars(&link_dir, ScanOptions::default(), &[], Some(&policy));
+		assert_eq!(folder.len(), 1);
+		assert!(folder.items()[0].has_sidecar());
+		assert_eq!(folder.items()[0].sidecars, vec![sidecar]);
 		std::fs::remove_dir_all(root).unwrap();
 	}
 }

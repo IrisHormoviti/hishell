@@ -122,11 +122,15 @@ pub struct Item {
 	pub custom_group: String,
 	/// A live download, copy or move attached to this item.
 	pub progress: Option<crate::progress::Progress>,
+	pub sidecars: Vec<PathBuf>,
 }
 
 impl Item {
-	/// An item with a live task cannot be opened or entered.
 	pub fn is_busy(&self) -> bool {
 		self.progress.is_some()
+	}
+
+	pub fn has_sidecar(&self) -> bool {
+		!self.sidecars.is_empty()
 	}
 }

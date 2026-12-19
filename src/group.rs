@@ -324,6 +324,7 @@ mod tests {
 			is_stashed: false,
 			custom_group: String::new(),
 			progress: None,
+			sidecars: Vec::new(),
 		}
 	}
 

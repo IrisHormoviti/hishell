@@ -76,8 +76,8 @@ pub use ops::{
 };
 pub use platform::{
 	AppCatalog, AppEntry, FreeDesktopApps, FreeDesktopMime, Launcher, Mime, MimeResolver, Platform,
-	PlatformError, Portal, PortalState, SoundPlayer, Thumbnail, ThumbnailRequest, Thumbnailer,
-	WritePolicy, mime_for_uri,
+	PlatformError, Portal, PortalState, SidecarPolicy, SoundPlayer, Thumbnail, ThumbnailRequest,
+	Thumbnailer, WritePolicy, mime_for_uri,
 };
 pub use progress::{Progress, ProgressAction, ProgressControl};
 pub use prompt::{FrontendRequest, Notice, Prompt};

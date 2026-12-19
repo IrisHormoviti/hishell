@@ -245,6 +245,16 @@ pub fn run_with(
 	paused: Option<&AtomicBool>,
 	progress: &mut dyn ProgressSink,
 ) -> OpOutcome {
+	run_with_sidecars(op, cancel, paused, progress, None)
+}
+
+pub fn run_with_sidecars(
+	op: &Op,
+	cancel: &AtomicBool,
+	paused: Option<&AtomicBool>,
+	progress: &mut dyn ProgressSink,
+	sidecars: Option<&dyn crate::platform::SidecarPolicy>,
+) -> OpOutcome {
 	let control = Control { cancel, paused };
 	let mut outcome = OpOutcome::default();
 	match op {
@@ -260,6 +270,7 @@ pub fn run_with(
 				move_mode: false,
 				control,
 				task: "Copying...",
+				sidecars: None,
 			},
 			progress,
 			&mut outcome,
@@ -276,6 +287,7 @@ pub fn run_with(
 				move_mode: true,
 				control,
 				task: "Moving...",
+				sidecars,
 			},
 			progress,
 			&mut outcome,
@@ -314,12 +326,13 @@ pub fn run_with(
 					} else {
 						"Copying..."
 					},
+					sidecars: if options.cut { sidecars } else { None },
 				},
 				progress,
 				&mut outcome,
 			);
 		}
-		Op::Rename { path, new_name } => rename(path, new_name, &mut outcome),
+		Op::Rename { path, new_name } => rename(path, new_name, sidecars, &mut outcome),
 		Op::Trash { paths } => {
 			if paths.is_empty() {
 				return outcome;
@@ -411,6 +424,7 @@ struct TransferSpec<'a> {
 	move_mode: bool,
 	control: Control<'a>,
 	task: &'a str,
+	sidecars: Option<&'a dyn crate::platform::SidecarPolicy>,
 }
 
 fn transfer(
@@ -434,6 +448,11 @@ fn transfer(
 			break;
 		}
 		let target = destination_for(source, dest, sources.len());
+		let attached = if spec.move_mode {
+			find_sidecars(source, spec.sidecars)
+		} else {
+			Vec::new()
+		};
 		let result = if spec.move_mode {
 			move_item(
 				source,
@@ -454,7 +473,25 @@ fn transfer(
 			)
 		};
 		match result {
-			Ok(true) => outcome.succeeded.push(target),
+			Ok(true) => {
+				for sidecar in attached {
+					let Some(ext) = sidecar.extension() else {
+						continue;
+					};
+					let sidecar_target = target.with_extension(ext);
+					if let Err(error) = move_item(
+						&sidecar,
+						&sidecar_target,
+						spec.options,
+						spec.control,
+						spec.task,
+						progress,
+					) {
+						fail(outcome, &sidecar, error);
+					}
+				}
+				outcome.succeeded.push(target);
+			}
 			Ok(false) => {
 				outcome.cancelled = true;
 				break;
@@ -749,7 +786,52 @@ fn make_symlink(_target: &Path, _link: &Path) -> Result<(), OpError> {
 	Err(OpError::Unsupported(String::from("symlinks")))
 }
 
-fn rename(path: &Path, new_name: &str, outcome: &mut OpOutcome) {
+fn find_sidecars(
+	owner: &Path,
+	policy: Option<&dyn crate::platform::SidecarPolicy>,
+) -> Vec<PathBuf> {
+	let Some(policy) = policy else {
+		return Vec::new();
+	};
+	let Ok(meta) = fs::symlink_metadata(owner) else {
+		return Vec::new();
+	};
+	if !meta.is_file() || meta.file_type().is_symlink() {
+		return Vec::new();
+	}
+	let Some(parent) = owner.parent() else {
+		return Vec::new();
+	};
+	let Some(owner_stem) = owner.file_stem().and_then(|s| s.to_str()) else {
+		return Vec::new();
+	};
+	let owner_stem_lower = owner_stem.to_ascii_lowercase();
+	let Ok(entries) = fs::read_dir(parent) else {
+		return Vec::new();
+	};
+	let mut found = Vec::new();
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if path == owner || !path.is_file() {
+			continue;
+		}
+		let same_stem = path
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.is_some_and(|stem| stem.to_ascii_lowercase() == owner_stem_lower);
+		if same_stem && policy.is_sidecar_of(&path, owner) {
+			found.push(path);
+		}
+	}
+	found
+}
+
+fn rename(
+	path: &Path,
+	new_name: &str,
+	sidecars: Option<&dyn crate::platform::SidecarPolicy>,
+	outcome: &mut OpOutcome,
+) {
 	let new_name = new_name.trim();
 	if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
 		fail(outcome, path, OpError::InvalidName(new_name.to_string()));
@@ -768,8 +850,22 @@ fn rename(path: &Path, new_name: &str, outcome: &mut OpOutcome) {
 		fail(outcome, path, OpError::Exists(target));
 		return;
 	}
+	let attached = find_sidecars(path, sidecars);
 	match fs::rename(path, &target) {
-		Ok(()) => outcome.succeeded.push(target),
+		Ok(()) => {
+			for sidecar in attached {
+				let Some(ext) = sidecar.extension() else {
+					continue;
+				};
+				let sidecar_target = target.with_extension(ext);
+				if sidecar_target != sidecar && !sidecar_target.exists() {
+					if let Err(error) = fs::rename(&sidecar, &sidecar_target) {
+						fail(outcome, &sidecar, io_error(error));
+					}
+				}
+			}
+			outcome.succeeded.push(target);
+		}
 		Err(error) => fail(outcome, path, io_error(error)),
 	}
 }
@@ -1164,6 +1260,97 @@ mod tests {
 			&cancel,
 		);
 		assert!(outcome.cancelled);
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	struct ExtSidecar(&'static str);
+
+	impl crate::platform::SidecarPolicy for ExtSidecar {
+		fn is_sidecar_of(&self, sidecar: &Path, owner: &Path) -> bool {
+			let s_ext = sidecar.extension().and_then(|e| e.to_str());
+			let o_ext = owner.extension().and_then(|e| e.to_str());
+			sidecar.file_stem() == owner.file_stem()
+				&& s_ext == Some(self.0)
+				&& o_ext != Some(self.0)
+		}
+	}
+
+	#[test]
+	fn move_and_rename_carry_sidecars() {
+		let root = tree("sidecar-move");
+		let dest = root.join("dest");
+		fs::create_dir_all(&dest).unwrap();
+		let owner = root.join("game.bin");
+		let sidecar = root.join("game.dat");
+		fs::write(&owner, b"rom").unwrap();
+		fs::write(&sidecar, b"save").unwrap();
+		let policy = ExtSidecar("dat");
+
+		let outcome = run_with_sidecars(
+			&Op::Move {
+				sources: vec![owner.clone()],
+				dest: dest.clone(),
+				options: CopyOptions::default(),
+			},
+			&AtomicBool::new(false),
+			None,
+			&mut NoProgress,
+			Some(&policy),
+		);
+		assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+		assert!(!owner.exists());
+		assert!(!sidecar.exists());
+		assert!(dest.join("game.bin").is_file());
+		assert!(dest.join("game.dat").is_file());
+
+		let outcome = run_with_sidecars(
+			&Op::Rename {
+				path: dest.join("game.bin"),
+				new_name: String::from("renamed.bin"),
+			},
+			&AtomicBool::new(false),
+			None,
+			&mut NoProgress,
+			Some(&policy),
+		);
+		assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+		assert!(dest.join("renamed.bin").is_file());
+		assert!(dest.join("renamed.dat").is_file());
+		assert!(!dest.join("game.dat").exists());
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn moving_symlink_leaves_target_sidecar() {
+		let root = tree("sidecar-symlink-move");
+		let real_dir = root.join("real");
+		let dest = root.join("dest");
+		fs::create_dir_all(&real_dir).unwrap();
+		fs::create_dir_all(&dest).unwrap();
+		let owner = real_dir.join("game.bin");
+		let sidecar = real_dir.join("game.dat");
+		let link = root.join("game.bin");
+		fs::write(&owner, b"rom").unwrap();
+		fs::write(&sidecar, b"save").unwrap();
+		std::os::unix::fs::symlink(&owner, &link).unwrap();
+		let policy = ExtSidecar("dat");
+
+		let outcome = run_with_sidecars(
+			&Op::Move {
+				sources: vec![link],
+				dest: dest.clone(),
+				options: CopyOptions::default(),
+			},
+			&AtomicBool::new(false),
+			None,
+			&mut NoProgress,
+			Some(&policy),
+		);
+		assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+		assert!(dest.join("game.bin").is_symlink());
+		assert!(sidecar.is_file());
+		assert!(!dest.join("game.dat").exists());
 		fs::remove_dir_all(root).unwrap();
 	}
 }
