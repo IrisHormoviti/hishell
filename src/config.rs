@@ -881,7 +881,7 @@ mod tests {
 			.set(
 				ConfigKey::Header,
 				ConfigValue::Json(
-					r#"["toolkit/PathBar","~/.local/dock","toolkit/ViewButton"]"#.into(),
+					r#"["toolkit/PathBar","~/.local/dock","toolkit/MenuBar"]"#.into(),
 				),
 			)
 			.unwrap();

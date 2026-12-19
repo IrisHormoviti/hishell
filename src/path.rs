@@ -236,6 +236,81 @@ pub fn complete(base: &str, text: &str, limit: i32) -> String {
 	serde_json::Value::Array(suggestions).to_string()
 }
 
+pub fn templates_dir() -> Option<PathBuf> {
+	if let Some(value) = std::env::var_os("XDG_TEMPLATES_DIR")
+		&& !value.is_empty()
+	{
+		return Some(PathBuf::from(value));
+	}
+	let home = dirs::home_dir()?;
+	let config_home = std::env::var_os("XDG_CONFIG_HOME")
+		.filter(|value| !value.is_empty())
+		.map(PathBuf::from)
+		.unwrap_or_else(|| home.join(".config"));
+	let body = std::fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+	parse_user_dir(&body, "XDG_TEMPLATES_DIR", &home)
+}
+
+pub fn parse_user_dir(body: &str, key: &str, home: &Path) -> Option<PathBuf> {
+	let prefix = format!("{key}=");
+	for raw in body.lines() {
+		let line = raw.trim();
+		if line.starts_with('#') || line.is_empty() {
+			continue;
+		}
+		let Some(rest) = line.strip_prefix(&prefix) else {
+			continue;
+		};
+		let value = rest
+			.trim()
+			.strip_prefix('"')
+			.and_then(|v| v.strip_suffix('"'))
+			.unwrap_or_else(|| rest.trim());
+		if value.is_empty() {
+			return None;
+		}
+		if let Some(sub) = value.strip_prefix("$HOME/") {
+			return Some(home.join(sub));
+		}
+		if value == "$HOME" {
+			return Some(home.to_path_buf());
+		}
+		if let Some(sub) = value.strip_prefix("~/") {
+			return Some(home.join(sub));
+		}
+		if value == "~" {
+			return Some(home.to_path_buf());
+		}
+		return Some(PathBuf::from(value));
+	}
+	None
+}
+
+pub fn list_templates(dir: &Path) -> Vec<(String, PathBuf)> {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return Vec::new();
+	};
+	let mut out = Vec::new();
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if !path.is_file() {
+			continue;
+		}
+		let name = entry.file_name().to_string_lossy().into_owned();
+		if name.starts_with('.') {
+			continue;
+		}
+		let label = path
+			.file_stem()
+			.map(|s| s.to_string_lossy().into_owned())
+			.filter(|s| !s.is_empty())
+			.unwrap_or(name);
+		out.push((label, path));
+	}
+	out.sort_by(|left, right| left.0.to_lowercase().cmp(&right.0.to_lowercase()));
+	out
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -279,5 +354,20 @@ mod tests {
 		assert_eq!(segments("/a/b/"), String::from("a\nb"));
 		assert_eq!(folder_name("/a/b/"), String::from("b"));
 		assert_eq!(path_for_index("/a/b/c", 1), String::from("/a/b"));
+	}
+
+	#[test]
+	fn parses_xdg_templates_dir_from_user_dirs() {
+		let home = Path::new("/tmp/home-test");
+		let body = "# comment\nXDG_TEMPLATES_DIR=\"$HOME/.local/templates\"\n";
+		assert_eq!(
+			parse_user_dir(body, "XDG_TEMPLATES_DIR", home),
+			Some(home.join(".local/templates"))
+		);
+		let absolute = "XDG_TEMPLATES_DIR=\"/opt/templates\"\n";
+		assert_eq!(
+			parse_user_dir(absolute, "XDG_TEMPLATES_DIR", home),
+			Some(PathBuf::from("/opt/templates"))
+		);
 	}
 }
