@@ -185,8 +185,11 @@ impl ProgressSink for JobProgressSink {
 
 pub struct Jobs {
 	job_tx: Mutex<Option<Sender<Job>>>,
+	job_rx: Mutex<Option<Receiver<Job>>>,
+	event_tx: Sender<JobEvent>,
 	events: Receiver<JobEvent>,
 	workers: Mutex<Vec<JoinHandle<()>>>,
+	worker_count: usize,
 	/// Outstanding tokens, so shutdown can unblock a paused worker.
 	tokens: Mutex<Vec<(JobId, CancelToken)>>,
 	next_id: AtomicU64,
@@ -196,10 +199,29 @@ impl Jobs {
 	pub fn new(workers: usize) -> Self {
 		let (job_tx, job_rx) = unbounded::<Job>();
 		let (event_tx, events) = unbounded::<JobEvent>();
-		let mut handles = Vec::with_capacity(workers.max(1));
-		for index in 0..workers.max(1) {
+		Self {
+			job_tx: Mutex::new(Some(job_tx)),
+			job_rx: Mutex::new(Some(job_rx)),
+			event_tx,
+			events,
+			workers: Mutex::new(Vec::new()),
+			worker_count: workers.max(1),
+			tokens: Mutex::new(Vec::new()),
+			next_id: AtomicU64::new(1),
+		}
+	}
+
+	fn ensure_workers(&self) {
+		let mut workers = self.workers.lock().unwrap();
+		if !workers.is_empty() || self.job_tx.lock().unwrap().is_none() {
+			return;
+		}
+		let Some(job_rx) = self.job_rx.lock().unwrap().take() else {
+			return;
+		};
+		for index in 0..self.worker_count {
 			let jobs = job_rx.clone();
-			let events = event_tx.clone();
+			let events = self.event_tx.clone();
 			if let Ok(handle) = std::thread::Builder::new()
 				.name(format!("hishell-job-{index}"))
 				.spawn(move || {
@@ -230,16 +252,8 @@ impl Jobs {
 						}
 					}
 				}) {
-				handles.push(handle);
+				workers.push(handle);
 			}
-		}
-
-		Self {
-			job_tx: Mutex::new(Some(job_tx)),
-			events,
-			workers: Mutex::new(handles),
-			tokens: Mutex::new(Vec::new()),
-			next_id: AtomicU64::new(1),
 		}
 	}
 
@@ -252,6 +266,7 @@ impl Jobs {
 		op: Op,
 		sidecars: Option<Arc<dyn SidecarPolicy>>,
 	) -> JobHandle {
+		self.ensure_workers();
 		let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
 		let cancel = CancelToken::default();
 		let job = Job {
@@ -295,6 +310,7 @@ impl Jobs {
 		let mut sender = self.job_tx.lock().unwrap();
 		sender.take();
 		drop(sender);
+		self.job_rx.lock().unwrap().take();
 		let mut workers = self.workers.lock().unwrap();
 		for worker in workers.drain(..) {
 			let _ = worker.join();
