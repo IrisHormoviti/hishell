@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.85"
 description = "Toolkit-agnostic core for the Hishell file manager"
 
+[features]
+default = []
+avif = ["image/avif"]
+
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -18,7 +22,7 @@ infer = "0.22"
 crossbeam-channel = "0.5"
 filetime = "0.2"
 lofty = "0.22"
-image = { version = "0.25", default-features = false, features = ["avif", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 trash = "5.2"
